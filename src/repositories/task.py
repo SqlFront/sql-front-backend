@@ -11,7 +11,6 @@ from src.models.clue import PurchasedClue
 from src.models.progress import UserProgress
 from src.models.task import Task, TaskSolved
 from src.models.user import User
-from src.repositories.achievement import AchievementRepository
 from src.repositories.user import UserRepository
 from src.utils.scoring_service import ScoringService
 
@@ -232,7 +231,7 @@ class TaskRepository:
         task_data = await self._get_task_data(mission_id, task_id)
         if not task_data:
             raise HTTPException(status_code=404, detail="Задача не найдена")
-        task_global_id, tags = task_data
+        task_global_id, _ = task_data
 
         already_solved = await self._check_already_solved(user_id, task_global_id)
 
@@ -278,13 +277,6 @@ class TaskRepository:
             else:
                 message = "Ответ неверный! За повторное решение баллы не списываются"
 
-        awarded_achievements = []
-        if is_correct and tags and not already_solved:
-            achievement_repo = AchievementRepository(self.session)
-            awarded_achievements = await achievement_repo.check_and_award_achievements(
-                user_id=user_id, task_tags=tags
-            )
-
         if is_correct and not already_solved:
             final_points = user_current_score + points_earned
         elif not is_correct and not already_solved:
@@ -299,7 +291,7 @@ class TaskRepository:
             "points_earned": points_earned,
             "points_penalty": points_penalty,
             "message": message,
-            "awarded_achievements": awarded_achievements,
+            "awarded_achievements": [],
             "current_points": final_points,
         }
 

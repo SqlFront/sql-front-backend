@@ -161,6 +161,19 @@ class QuestRepository:
 
         return {"status": "success", "next_scene_id": next_scene_id}
 
+    async def restart_quest(self, user_id: int, quest_id: str) -> UserQuestProgress:
+        quest_data = QuestLoader.get_quest(quest_id)
+        progress = await self._get_user_progress(user_id, quest_id)
+        if not progress:
+            raise HTTPException(status_code=404, detail="Квест не начат")
+        if progress.completed_at is None:
+            raise HTTPException(status_code=400, detail="Квест ещё не пройден")
+
+        progress.current_scene_id = quest_data["start_scene_id"]
+        progress.completed_at = None
+        await self.session.commit()
+        return progress
+
     async def _validate_quest_exists(self, quest_id: str):
         json_path = Path(f"quests/{quest_id}.json")
         if not json_path.exists():

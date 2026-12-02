@@ -1,6 +1,8 @@
 from typing import Any, List, Optional
 from pydantic import BaseModel
 
+from src.schemas.achievement import AchievementAward
+
 
 class QuestProgressResponse(BaseModel):
     scene_id: str
@@ -24,10 +26,6 @@ class PointsInfo(BaseModel):
     penalty: int
 
 
-class AchievementAward(BaseModel):
-    achievement_id: int
-    name: str
-    description: str
 
 
 class QuestSubmitResponse(BaseModel):

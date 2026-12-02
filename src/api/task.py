@@ -7,6 +7,7 @@ from database import get_db
 from src.api.dependencies import get_task_repository
 from src.models.clue import PurchasedClue
 from src.models.user import User
+from src.repositories.achievement import AchievementRepository
 from src.repositories.task import TaskRepository
 from src.schemas.task import (
     GroupedTasksResponse,
@@ -32,6 +33,15 @@ logger = logging.getLogger("api.task")
 
 router = APIRouter(prefix="/api/missions", tags=["Миссии и задачи"])
 sql_executor = SQLExecutor(settings.GAME_DATABASE_URL)
+
+
+async def _evaluate_achievements(db: AsyncSession, user_id: int, reason: str) -> list:
+    try:
+        return await AchievementRepository(db).evaluate(user_id, reason=reason)
+    except Exception:
+        logger.exception("Achievement evaluation failed")
+        await db.rollback()
+        return []
 
 
 def _reveal_expected(task):
@@ -427,6 +437,12 @@ async def submit_sql_query(
                 "is_correct": is_correct,
             },
         )
+        if is_correct:
+            result["awarded_achievements"] = await _evaluate_achievements(
+                db,
+                current_user.user_id,
+                f"За задачу {mission_id}.{task_id} «{getattr(task, 'title', '')}»",
+            )
         return {
             **result, 
             "is_correct": is_correct,
