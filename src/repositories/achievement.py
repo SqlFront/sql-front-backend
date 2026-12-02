@@ -30,6 +30,12 @@ CATEGORY_ORDER = [
 
 TRACKED_EVENTS = ("history_source_opened", "theory_doc_opened")
 
+TIER_REASONS = {
+    "no_clue": "Решено {count} задач без подсказок",
+    "first_try": "Решено {count} задач с первой попытки",
+    "event_keys": "Открыто {count} ссылок на документацию",
+}
+
 EPOCH = datetime(1970, 1, 1)
 
 logger = logging.getLogger("achievements")
@@ -63,6 +69,7 @@ class AchievementRepository:
                 Task.mission_id,
                 Task.task_id,
                 Task.tags,
+                TaskSolved.user_query,
             )
             .join(Task, Task.task_global_id == TaskSolved.task_global_id)
             .where(TaskSolved.user_id == user_id)
@@ -75,6 +82,7 @@ class AchievementRepository:
                     task_id=row.task_id,
                     tags=row.tags or [],
                     solved_at=to_naive_utc(row.solved_at or row.updated_at) or EPOCH,
+                    query=row.user_query or "",
                 )
             )
 
@@ -164,21 +172,29 @@ class AchievementRepository:
         )
 
     @staticmethod
-    def _award_payload(achievement: Achievement, level: int, reason: Optional[str]) -> Dict[str, Any]:
+    def _award_reason(achievement: Achievement, level: int) -> Optional[str]:
+        tiers = sorted(int(value) for value in (achievement.tiers or []))
+        template = TIER_REASONS.get(achievement.rule_type or "")
+        if tiers and template and 0 < level <= len(tiers):
+            return template.format(count=tiers[level - 1])
+        return achievement.description
+
+    @classmethod
+    def _award_payload(cls, achievement: Achievement, level: int) -> Dict[str, Any]:
         return {
             "achievement_id": achievement.achievement_id,
             "name": achievement.name,
             "description": achievement.description,
             "level": level if achievement.tiers else None,
             "max_level": len(achievement.tiers) if achievement.tiers else None,
-            "reason": reason,
+            "reason": cls._award_reason(achievement, level),
         }
 
-    async def evaluate(self, user_id: int, reason: Optional[str] = None) -> List[Dict[str, Any]]:
-        awarded, _, _, _ = await self._evaluate_all(user_id, reason)
+    async def evaluate(self, user_id: int) -> List[Dict[str, Any]]:
+        awarded, _, _, _ = await self._evaluate_all(user_id)
         return awarded
 
-    async def _evaluate_all(self, user_id: int, reason: Optional[str] = None):
+    async def _evaluate_all(self, user_id: int):
         activity = await self.load_activity(user_id)
         achievements = await self._visible_achievements()
         rows = await self._user_rows(user_id)
@@ -206,7 +222,7 @@ class AchievementRepository:
                 )
                 self.session.add(row)
                 rows[achievement.achievement_id] = row
-                awarded.append(self._award_payload(achievement, result.level, reason))
+                awarded.append(self._award_payload(achievement, result.level))
                 continue
 
             stored_level = row.level or 1
@@ -214,7 +230,7 @@ class AchievementRepository:
             merged_dates.update(row.level_dates or {})
             if result.level > stored_level:
                 row.level = result.level
-                awarded.append(self._award_payload(achievement, result.level, reason))
+                awarded.append(self._award_payload(achievement, result.level))
             if merged_dates != (row.level_dates or {}):
                 row.level_dates = merged_dates
             if row.awarded_at is None and 1 in result.level_dates:

@@ -35,9 +35,9 @@ router = APIRouter(prefix="/api/missions", tags=["Миссии и задачи"]
 sql_executor = SQLExecutor(settings.GAME_DATABASE_URL)
 
 
-async def _evaluate_achievements(db: AsyncSession, user_id: int, reason: str) -> list:
+async def _evaluate_achievements(db: AsyncSession, user_id: int) -> list:
     try:
-        return await AchievementRepository(db).evaluate(user_id, reason=reason)
+        return await AchievementRepository(db).evaluate(user_id)
     except Exception:
         logger.exception("Achievement evaluation failed")
         await db.rollback()
@@ -435,11 +435,7 @@ async def submit_sql_query(
             },
         )
         if is_correct:
-            result["awarded_achievements"] = await _evaluate_achievements(
-                db,
-                current_user.user_id,
-                f"За задачу {mission_id}.{task_id} «{getattr(task, 'title', '')}»",
-            )
+            result["awarded_achievements"] = await _evaluate_achievements(db, current_user.user_id)
         return {
             **result, 
             "is_correct": is_correct,

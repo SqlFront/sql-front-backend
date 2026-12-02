@@ -17,12 +17,6 @@ logger = logging.getLogger("api.achievement")
 
 router = APIRouter(prefix="/api/achievements", tags=["Достижения"])
 
-EVENT_REASONS = {
-    "history_source_opened": "За изученную историческую справку",
-    "theory_doc_opened": "За изученную документацию",
-}
-
-
 @router.get(
     "/", summary="Каталог достижений со статусом и прогрессом", response_model=AchievementsResponse
 )
@@ -50,7 +44,7 @@ async def log_achievement_event(
         payload={"key": data.key},
     )
     try:
-        awarded = await repo.evaluate(current_user.user_id, reason=EVENT_REASONS[data.event_type])
+        awarded = await repo.evaluate(current_user.user_id)
     except Exception:
         logger.exception("Achievement evaluation failed")
         await repo.session.rollback()

@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -20,6 +21,7 @@ class SolvedTask:
     task_id: int
     tags: Sequence[str]
     solved_at: datetime
+    query: str = ""
 
 
 @dataclass
@@ -60,6 +62,10 @@ def rule_items(rule_type: Optional[str], params: Dict[str, Any], activity: UserA
     elif rule_type == "solved_tag":
         tag = params.get("tag")
         items = _solved_items(activity, lambda task: tag in (task.tags or []))
+    elif rule_type == "solved_query":
+        pattern = str(params.get("pattern") or "")
+        regex = re.compile(rf"\b{re.escape(pattern)}\b", re.IGNORECASE) if pattern else None
+        items = _solved_items(activity, lambda task: bool(regex and regex.search(task.query or "")))
     elif rule_type == "solved_tasks":
         targets = {tuple(pair) for pair in params.get("tasks", [])}
         items = _solved_items(activity, lambda task: (task.mission_id, task.task_id) in targets)

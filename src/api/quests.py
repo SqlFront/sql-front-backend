@@ -310,10 +310,7 @@ async def submit_quest_solution(
     awarded_achievements = []
     if is_correct:
         try:
-            awarded_achievements = await AchievementRepository(db).evaluate(
-                current_user.user_id,
-                reason=f"За квест «{QuestLoader.get_quest(quest_id).get('title', quest_id)}»",
-            )
+            awarded_achievements = await AchievementRepository(db).evaluate(current_user.user_id)
         except Exception:
             await db.rollback()
             awarded_achievements = []

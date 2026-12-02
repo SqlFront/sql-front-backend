@@ -17,11 +17,30 @@ def at(minutes: int) -> datetime:
     return BASE + timedelta(minutes=minutes)
 
 
-def solved(gid: int, mission: int, task: int, tags=(), minute: int = 0) -> SolvedTask:
-    return SolvedTask(task_global_id=gid, mission_id=mission, task_id=task, tags=list(tags), solved_at=at(minute))
+def solved(gid: int, mission: int, task: int, tags=(), minute: int = 0, query: str = "") -> SolvedTask:
+    return SolvedTask(
+        task_global_id=gid,
+        mission_id=mission,
+        task_id=task,
+        tags=list(tags),
+        solved_at=at(minute),
+        query=query,
+    )
 
 
 class TestAchievementRules(unittest.TestCase):
+    def test_solved_query_counts_any_join_in_user_solution(self):
+        activity = UserActivity(solved=[
+            solved(1, 1, 21, (), 1, "SELECT s.full_name FROM soldier s JOIN military_service ms ON ms.soldier_id = s.id"),
+            solved(2, 2, 1, (), 2, "select * from soldier s\nleft join medal m on true"),
+            solved(3, 0, 1, (), 3, "SELECT joined_at FROM soldier"),
+            solved(4, 0, 2, (), 4, ""),
+        ])
+        result = evaluate_rule("solved_query", {"pattern": "join"}, 2, None, activity)
+        self.assertEqual(result.current, 2)
+        self.assertEqual(result.level, 1)
+        self.assertEqual(result.level_dates[1], at(2))
+
     def test_solved_tag_counts_only_tagged_tasks(self):
         activity = UserActivity(solved=[
             solved(1, 0, 1, ["easy"], 1),
