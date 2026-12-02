@@ -1,6 +1,6 @@
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from src.schemas.achievement import AchievementAward
 
@@ -25,8 +25,7 @@ class TaskInfo(TaskBase):
     is_solved: bool
     user_solution: Optional[str] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class MissionTasks(BaseModel):
@@ -106,6 +105,8 @@ class TaskWithStatusResponse(BaseModel):
     user_solution: Optional[str] = None
     has_clue1: bool
     has_clue2: bool
+    clue: Optional[str] = None
+    expected_result: Optional[dict] = None
     previous: dict
     next: dict
     difficulty: Optional[str] = None
