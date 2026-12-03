@@ -1,5 +1,6 @@
 import bcrypt
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.achievement import Achievement, UsersAchievements
@@ -89,18 +90,33 @@ class UserRepository:
 
     async def get_top_users(self, limit: int = 10) -> list[dict]:
         achievements_subq = (
-            select(UsersAchievements.user_id, Achievement.icon)
+            select(UsersAchievements.user_id, Achievement.achievement_id, Achievement.name)
             .join(
                 Achievement,
                 Achievement.achievement_id == UsersAchievements.achievement_id,
             )
-            .where(Achievement.category_name.like("Техническое мастерство"))
+            .where(
+                (Achievement.category_name == "Мастерство")
+                & (Achievement.is_hidden.is_(False))
+                & (Achievement.is_secret.is_(False))
+            )
             .subquery()
         )
         user_achievements = (
             select(
                 achievements_subq.c.user_id,
-                func.array_agg(achievements_subq.c.icon).label("tech_icons"),
+                func.array_agg(
+                    aggregate_order_by(
+                        achievements_subq.c.achievement_id,
+                        achievements_subq.c.achievement_id,
+                    )
+                ).label("tech_ids"),
+                func.array_agg(
+                    aggregate_order_by(
+                        achievements_subq.c.name,
+                        achievements_subq.c.achievement_id,
+                    )
+                ).label("tech_names"),
             )
             .group_by(achievements_subq.c.user_id)
             .subquery()
@@ -112,7 +128,8 @@ class UserRepository:
                 User.fullname,
                 User.group,
                 User.total_score,
-                user_achievements.c.tech_icons,
+                user_achievements.c.tech_ids,
+                user_achievements.c.tech_names,
             )
             .outerjoin(user_achievements, user_achievements.c.user_id == User.user_id)
             .order_by(User.total_score.desc())
@@ -127,25 +144,43 @@ class UserRepository:
                     "group": row.group,
                     "total_score": row.total_score,
                     "place": idx,
-                    "achievement_icons": row.tech_icons if row.tech_icons else [],
+                    "achievements": [
+                        {"achievement_id": achievement_id, "name": name}
+                        for achievement_id, name in zip(row.tech_ids or [], row.tech_names or [])
+                    ],
                 }
             )
         return users
 
     async def get_user_place(self, user_id: int) -> dict:
         achievements_subq = (
-            select(UsersAchievements.user_id, Achievement.icon)
+            select(UsersAchievements.user_id, Achievement.achievement_id, Achievement.name)
             .join(
                 Achievement,
                 Achievement.achievement_id == UsersAchievements.achievement_id,
             )
-            .where(Achievement.category_name.like("Техническое мастерство"))
+            .where(
+                (Achievement.category_name == "Мастерство")
+                & (Achievement.is_hidden.is_(False))
+                & (Achievement.is_secret.is_(False))
+            )
             .subquery()
         )
         user_achievements = (
             select(
                 achievements_subq.c.user_id,
-                func.array_agg(achievements_subq.c.icon).label("tech_icons"),
+                func.array_agg(
+                    aggregate_order_by(
+                        achievements_subq.c.achievement_id,
+                        achievements_subq.c.achievement_id,
+                    )
+                ).label("tech_ids"),
+                func.array_agg(
+                    aggregate_order_by(
+                        achievements_subq.c.name,
+                        achievements_subq.c.achievement_id,
+                    )
+                ).label("tech_names"),
             )
             .group_by(achievements_subq.c.user_id)
             .subquery()
@@ -157,7 +192,8 @@ class UserRepository:
                 User.fullname,
                 User.group,
                 User.total_score,
-                user_achievements.c.tech_icons,
+                user_achievements.c.tech_ids,
+                user_achievements.c.tech_names,
             )
             .outerjoin(user_achievements, user_achievements.c.user_id == User.user_id)
             .order_by(User.total_score.desc())
@@ -173,7 +209,10 @@ class UserRepository:
                     "group": row.group,
                     "total_score": row.total_score,
                     "place": idx,
-                    "achievement_icons": row.tech_icons if row.tech_icons else [],
+                    "achievements": [
+                        {"achievement_id": achievement_id, "name": name}
+                        for achievement_id, name in zip(row.tech_ids or [], row.tech_names or [])
+                    ],
                 }
                 break
         return user_data

@@ -2,6 +2,8 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict
 
+from src.schemas.achievement import AchievementAward
+
 
 class TaskBase(BaseModel):
     mission_id: int
@@ -110,11 +112,6 @@ class TaskWithStatusResponse(BaseModel):
     difficulty: Optional[str] = None
 
 
-class AchievementAward(BaseModel):
-    achievement_id: int
-    name: str
-    description: str
-    icon: str
 
 
 class TaskSubmissionResult(BaseModel):
