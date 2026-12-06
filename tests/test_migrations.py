@@ -141,5 +141,11 @@ class TestMigrations(unittest.TestCase):
         self.assertIn("military_service_id_seq", game3_content)
         self.assertIn("ALTER TABLE public.military_service ALTER COLUMN id SET DEFAULT nextval", game3_content)
 
+        quest_mig1 = MIGRATIONS_DIR / "quest_db" / "001_grant_sql_runner_permissions.sql"
+        self.assertTrue(quest_mig1.exists(), "quest_db migration 001 must exist")
+        quest1_content = quest_mig1.read_text(encoding="utf-8")
+        self.assertIn("GRANT SELECT, UPDATE ON ALL TABLES IN SCHEMA public TO sql_runner", quest1_content)
+        self.assertIn("sql_runner", quest1_content)
+
 if __name__ == "__main__":
     unittest.main()
