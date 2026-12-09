@@ -1,9 +1,12 @@
+import logging
+import re
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-import re
 
 from config import settings
 from database import get_db
+from src.api.dependencies import get_achievement_repository
 from src.models.user import User
 from src.repositories.achievement import AchievementRepository
 from src.repositories.quest import QuestRepository
@@ -19,6 +22,8 @@ from src.utils.auth import get_current_user
 from src.utils.sql_executor import SQLExecutor
 from src.utils.quest_loader import QuestLoader
 from src.utils.scoring_service import ScoringService
+
+logger = logging.getLogger("api.quests")
 
 router = APIRouter(prefix="/api/quests", tags=["Квесты"])
 sql_executor = SQLExecutor(settings.QUEST_DATABASE_URL)
@@ -202,6 +207,7 @@ async def submit_quest_solution(
     current_user: User = Depends(get_current_user),
     repo: QuestRepository = Depends(get_quest_repository),
     db: AsyncSession = Depends(get_db),
+    achievement_repo: AchievementRepository = Depends(get_achievement_repository),
 ):
     scene = await repo.get_user_current_scene(current_user.user_id, quest_id)
     scene_id = scene["scene_id"]
@@ -298,7 +304,8 @@ async def submit_quest_solution(
             event = UserEvent(user_id=current_user.user_id, event_type="quest_task_solved", payload={"quest_id": quest_id, "scene_id": scene_id, "is_correct": True})
             db.add(event)
         else:
-            await scoring_service.deduct_points(current_user.user_id, 10)
+            if not already_solved:
+                await scoring_service.deduct_points(current_user.user_id, 10)
             from src.models.user_event import UserEvent
             event = UserEvent(user_id=current_user.user_id, event_type="quest_task_failed", payload={"quest_id": quest_id, "scene_id": scene_id, "is_correct": False})
             db.add(event)
@@ -311,8 +318,9 @@ async def submit_quest_solution(
     awarded_achievements = []
     if is_correct:
         try:
-            awarded_achievements = await AchievementRepository(db).evaluate(current_user.user_id)
+            awarded_achievements = await achievement_repo.evaluate(current_user.user_id)
         except Exception:
+            logger.exception("Achievement evaluation failed")
             await db.rollback()
             awarded_achievements = []
 
@@ -320,7 +328,7 @@ async def submit_quest_solution(
         "is_correct": is_correct,
         "points": {
             "earned": 100 if is_correct and not already_solved else 0,
-            "penalty": 0 if is_correct else 10,
+            "penalty": 10 if not is_correct and not already_solved else 0,
         },
         "is_quest_completed": is_quest_completed,
         "awarded_achievements": awarded_achievements,

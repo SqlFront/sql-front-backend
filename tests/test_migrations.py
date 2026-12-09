@@ -147,5 +147,40 @@ class TestMigrations(unittest.TestCase):
         self.assertIn("GRANT SELECT, UPDATE ON ALL TABLES IN SCHEMA public TO sql_runner", quest1_content)
         self.assertIn("sql_runner", quest1_content)
 
+    def test_migration_numbers_are_unique(self):
+        for db_dir in MIGRATIONS_DIR.iterdir():
+            if not db_dir.is_dir():
+                continue
+            numbers = [path.name.split("_", 1)[0] for path in db_dir.glob("*.sql")]
+            self.assertEqual(len(numbers), len(set(numbers)), f"duplicate migration number in {db_dir.name}")
+
+    def test_achievement_migrations(self):
+        users_dir = MIGRATIONS_DIR / "users_db"
+
+        redesign = (users_dir / "014_achievements_redesign.sql").read_text(encoding="utf-8")
+        self.assertIn("ADD COLUMN IF NOT EXISTS rule_type", redesign)
+        self.assertIn("ADD COLUMN IF NOT EXISTS level_dates", redesign)
+        self.assertIn("ON CONFLICT (achievement_id) DO UPDATE SET", redesign)
+        self.assertIn("'Боевое крещение'", redesign)
+        self.assertIn("achievements_achievement_id_seq", redesign)
+
+        join_texts = (users_dir / "015_achievements_join_and_texts.sql").read_text(encoding="utf-8")
+        self.assertIn("rule_type = 'solved_query'", join_texts)
+        self.assertIn('{"pattern": "join"}', join_texts)
+        self.assertIn("WHERE achievement_id = 11", join_texts)
+
+        event_key = (users_dir / "016_user_events_event_key.sql").read_text(encoding="utf-8")
+        self.assertIn("ADD PRIMARY KEY (id, \"timestamp\")", event_key)
+        self.assertIn("ALTER COLUMN task_id DROP NOT NULL", event_key)
+        self.assertIn("idx_user_events_user_type_time", event_key)
+        self.assertNotIn("ADD UNIQUE", event_key)
+
+        review_fixes = (users_dir / "017_achievements_review_fixes.sql").read_text(encoding="utf-8")
+        self.assertIn("DELETE FROM public.users_achievements", review_fixes)
+        self.assertIn("ADD PRIMARY KEY (user_id, achievement_id)", review_fixes)
+        self.assertIn('"fallback_tag": "join"', review_fixes)
+        self.assertIn("DROP COLUMN IF EXISTS icon", review_fixes)
+
+
 if __name__ == "__main__":
     unittest.main()

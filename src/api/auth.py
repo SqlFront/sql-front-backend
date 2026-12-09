@@ -1,16 +1,20 @@
+import logging
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from src.api.dependencies import get_user_repository
+from src.api.dependencies import get_achievement_repository, get_user_repository
 from src.models.user import User
+from src.repositories.achievement import AchievementRepository
 from src.repositories.user import UserRepository
 from src.schemas.token import Token
 from src.schemas.user import PasswordResetRequest, UserCreate, UserLogin, UserPublic
 from src.utils.analytics import log_user_event
 from src.utils.auth import create_access_token, get_current_user
+
+logger = logging.getLogger("api.auth")
 
 router = APIRouter(prefix="/api/auth", tags=["Auth"])
 
@@ -68,6 +72,7 @@ async def register(
 async def login(
     user_data: UserLogin,
     user_repo: UserRepository = Depends(get_user_repository),
+    achievement_repo: AchievementRepository = Depends(get_achievement_repository),
 ):
     user = await user_repo.get_user_by_login(user_data.login)
     if not user or not await user_repo.verify_password(
@@ -77,10 +82,16 @@ async def login(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Некорректный логин или пароль",
         )
+    user_id = user.user_id
     access_token = create_access_token(
         data={"sub": user.login},
         expires_delta=timedelta(hours=24),
     )
+    try:
+        await achievement_repo.evaluate(user_id)
+    except Exception:
+        logger.exception("Achievement evaluation on login failed")
+        await achievement_repo.session.rollback()
     return {"access_token": access_token, "token_type": "bearer"}
 
 

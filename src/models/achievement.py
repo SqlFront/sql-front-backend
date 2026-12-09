@@ -18,7 +18,6 @@ class Achievement(Base):
 
     achievement_id = Column(Integer, primary_key=True, index=True)
     category_name = Column(String, nullable=False)
-    icon = Column(String, nullable=False)
     name = Column(String, nullable=False)
     description = Column(String, nullable=False)
     historical_info = Column(String, nullable=True)

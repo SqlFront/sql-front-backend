@@ -2,7 +2,8 @@ import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +12,7 @@ from src.models.clue import PurchasedClue
 from src.models.quest import QuestTaskSolved
 from src.models.task import Task, TaskSolved
 from src.models.user_event import UserEvent
+from src.utils.achievement_keys import ACHIEVEMENT_EVENT_KEYS, is_known_event_key
 from src.utils.achievement_rules import (
     RuleResult,
     SolvedTask,
@@ -28,7 +30,7 @@ CATEGORY_ORDER = [
     "Засекречено",
 ]
 
-TRACKED_EVENTS = ("history_source_opened", "theory_doc_opened")
+TRACKED_EVENTS = tuple(ACHIEVEMENT_EVENT_KEYS)
 
 TIER_REASONS = {
     "no_clue": "Решено {count} задач без подсказок",
@@ -119,7 +121,7 @@ class AchievementRepository:
         )
         for row in event_rows:
             key = str((row.payload or {}).get("key") or "")
-            if not key:
+            if not is_known_event_key(row.event_type, key):
                 continue
             keys = activity.event_keys.setdefault(row.event_type, {})
             keys.setdefault(key, to_naive_utc(row.timestamp))
@@ -143,6 +145,18 @@ class AchievementRepository:
         activity.mission_task_counts = {mission: count for mission, count in count_rows.all()}
 
         return activity
+
+    async def has_event(self, user_id: int, event_type: str, key: str) -> bool:
+        result = await self.session.execute(
+            select(UserEvent.id)
+            .where(
+                (UserEvent.user_id == user_id)
+                & (UserEvent.event_type == event_type)
+                & (UserEvent.payload["key"].as_string() == key)
+            )
+            .limit(1)
+        )
+        return result.first() is not None
 
     async def _visible_achievements(self) -> List[Achievement]:
         result = await self.session.execute(
@@ -190,57 +204,87 @@ class AchievementRepository:
             "reason": cls._award_reason(achievement, level),
         }
 
-    async def evaluate(self, user_id: int) -> List[Dict[str, Any]]:
-        awarded, _, _, _ = await self._evaluate_all(user_id)
-        return awarded
-
-    async def _evaluate_all(self, user_id: int):
+    async def _compute(self, user_id: int):
         activity = await self.load_activity(user_id)
         achievements = await self._visible_achievements()
         rows = await self._user_rows(user_id)
-        results: Dict[int, RuleResult] = {}
+        results: Dict[int, RuleResult] = {
+            achievement.achievement_id: self._evaluate(achievement, activity)
+            for achievement in achievements
+            if achievement.rule_type
+        }
+        return achievements, rows, results
+
+    async def _save_award(
+        self,
+        user_id: int,
+        achievement_id: int,
+        level: int,
+        awarded_at: Optional[datetime],
+        dates: Dict[str, str],
+    ) -> Optional[int]:
+        table = UsersAchievements.__table__
+        statement = insert(table).values(
+            user_id=user_id,
+            achievement_id=achievement_id,
+            awarded_at=awarded_at,
+            level=level,
+            level_dates=dates,
+        )
+        merged_dates = statement.excluded.level_dates.op("||", return_type=JSONB)(table.c.level_dates)
+        statement = statement.on_conflict_do_update(
+            index_elements=[table.c.user_id, table.c.achievement_id],
+            set_={
+                "level": func.greatest(table.c.level, statement.excluded.level),
+                "level_dates": merged_dates,
+                "awarded_at": func.coalesce(table.c.awarded_at, statement.excluded.awarded_at),
+            },
+            where=or_(
+                table.c.level < statement.excluded.level,
+                merged_dates.is_distinct_from(table.c.level_dates),
+                and_(table.c.awarded_at.is_(None), statement.excluded.awarded_at.is_not(None)),
+            ),
+        ).returning(table.c.level)
+        result = await self.session.execute(statement)
+        return result.scalar_one_or_none()
+
+    async def evaluate(self, user_id: int) -> List[Dict[str, Any]]:
+        achievements, rows, results = await self._compute(user_id)
         awarded: List[Dict[str, Any]] = []
 
         for achievement in achievements:
-            if not achievement.rule_type:
-                continue
-            result = self._evaluate(achievement, activity)
-            results[achievement.achievement_id] = result
-            if result.level == 0:
+            result = results.get(achievement.achievement_id)
+            if result is None or result.level == 0:
                 continue
 
-            dates = {str(level): moment.isoformat() for level, moment in result.level_dates.items()}
             row = rows.get(achievement.achievement_id)
-
-            if row is None:
-                row = UsersAchievements(
-                    user_id=user_id,
-                    achievement_id=achievement.achievement_id,
-                    awarded_at=result.level_dates.get(1),
-                    level=result.level,
-                    level_dates=dates,
-                )
-                self.session.add(row)
-                rows[achievement.achievement_id] = row
-                awarded.append(self._award_payload(achievement, result.level))
+            stored_level = (row.level or 1) if row else 0
+            stored_dates = (row.level_dates or {}) if row else {}
+            dates = {str(level): moment.isoformat() for level, moment in result.level_dates.items()}
+            needs_save = (
+                row is None
+                or result.level > stored_level
+                or {**dates, **stored_dates} != stored_dates
+                or (row.awarded_at is None and 1 in result.level_dates)
+            )
+            if not needs_save:
                 continue
 
-            stored_level = row.level or 1
-            merged_dates = dict(dates)
-            merged_dates.update(row.level_dates or {})
-            if result.level > stored_level:
-                row.level = result.level
-                awarded.append(self._award_payload(achievement, result.level))
-            if merged_dates != (row.level_dates or {}):
-                row.level_dates = merged_dates
-            if row.awarded_at is None and 1 in result.level_dates:
-                row.awarded_at = result.level_dates[1]
+            saved_level = await self._save_award(
+                user_id,
+                achievement.achievement_id,
+                result.level,
+                result.level_dates.get(1),
+                dates,
+            )
+            if saved_level is not None and saved_level > stored_level:
+                awarded.append(self._award_payload(achievement, saved_level))
 
         await self.session.commit()
-        return awarded, activity, achievements, (rows, results)
+        return awarded
 
     async def get_catalog(self, user_id: int) -> Dict[str, Any]:
-        _, _, achievements, (rows, results) = await self._evaluate_all(user_id)
+        achievements, rows, results = await self._compute(user_id)
 
         grouped: Dict[str, List[Dict[str, Any]]] = {}
         earned_total = 0
@@ -248,7 +292,18 @@ class AchievementRepository:
         for achievement in achievements:
             row = rows.get(achievement.achievement_id)
             result = results.get(achievement.achievement_id)
-            is_earned = row is not None
+            computed_level = result.level if result is not None else 0
+            stored_level = (row.level or 1) if row else 0
+            computed_dates = (
+                {str(level): moment.isoformat() for level, moment in result.level_dates.items()}
+                if result is not None
+                else {}
+            )
+            dates = {**computed_dates, **((row.level_dates or {}) if row else {})}
+            awarded_at = (row.awarded_at if row else None) or (
+                result.level_dates.get(1) if result is not None else None
+            )
+            is_earned = row is not None or computed_level > 0
             earned_total += int(is_earned)
             is_hidden_secret = achievement.is_secret and not is_earned
 
@@ -256,13 +311,11 @@ class AchievementRepository:
             tier = None
             if achievement.tiers and result is not None:
                 thresholds = result.tiers or []
-                level = max(row.level or 1, result.level) if row else result.level
-                stored_dates = (row.level_dates or {}) if row else {}
                 tier = {
-                    "level": level,
+                    "level": max(stored_level, computed_level),
                     "max_level": len(thresholds),
                     "next_fraction": next_tier_fraction(result.current, thresholds),
-                    "dates": [stored_dates.get(str(index + 1)) for index in range(len(thresholds))],
+                    "dates": [dates.get(str(index + 1)) for index in range(len(thresholds))],
                 }
             elif (
                 not is_hidden_secret
@@ -285,7 +338,7 @@ class AchievementRepository:
                     "hint": achievement.hint if achievement.is_secret else None,
                     "is_secret": achievement.is_secret,
                     "is_earned": is_earned,
-                    "awarded_at": _iso(row.awarded_at) if row else None,
+                    "awarded_at": _iso(awarded_at),
                     "progress": progress,
                     "tier": tier,
                 }

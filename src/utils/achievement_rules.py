@@ -4,6 +4,13 @@ from datetime import date, datetime, time, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 
+NON_CODE_PATTERN = re.compile(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/", re.DOTALL)
+
+
+def strip_non_code(query: str) -> str:
+    return NON_CODE_PATTERN.sub(" ", query or "")
+
+
 def to_naive_utc(value: Optional[date]) -> Optional[datetime]:
     if value is None:
         return None
@@ -64,8 +71,15 @@ def rule_items(rule_type: Optional[str], params: Dict[str, Any], activity: UserA
         items = _solved_items(activity, lambda task: tag in (task.tags or []))
     elif rule_type == "solved_query":
         pattern = str(params.get("pattern") or "")
+        fallback_tag = params.get("fallback_tag")
         regex = re.compile(rf"\b{re.escape(pattern)}\b", re.IGNORECASE) if pattern else None
-        items = _solved_items(activity, lambda task: bool(regex and regex.search(task.query or "")))
+
+        def matches(task: SolvedTask) -> bool:
+            if not task.query:
+                return bool(fallback_tag) and fallback_tag in (task.tags or [])
+            return bool(regex and regex.search(strip_non_code(task.query)))
+
+        items = _solved_items(activity, matches)
     elif rule_type == "solved_tasks":
         targets = {tuple(pair) for pair in params.get("tasks", [])}
         items = _solved_items(activity, lambda task: (task.mission_id, task.task_id) in targets)

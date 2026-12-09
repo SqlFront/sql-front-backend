@@ -41,6 +41,28 @@ class TestAchievementRules(unittest.TestCase):
         self.assertEqual(result.level, 1)
         self.assertEqual(result.level_dates[1], at(2))
 
+    def test_solved_query_ignores_join_in_comments_and_strings(self):
+        activity = UserActivity(solved=[
+            solved(1, 0, 1, (), 1, "SELECT * FROM soldier -- join"),
+            solved(2, 0, 2, (), 2, "SELECT * FROM soldier /* JOIN medal */"),
+            solved(3, 0, 3, (), 3, "SELECT 'join' AS word FROM soldier"),
+            solved(4, 0, 4, (), 4, "SELECT 'it''s -- fine' FROM soldier s JOIN medal m ON true"),
+        ])
+        result = evaluate_rule("solved_query", {"pattern": "join"}, 1, None, activity)
+        self.assertEqual(result.current, 1)
+        self.assertEqual(result.level_dates[1], at(4))
+
+    def test_solved_query_falls_back_to_tag_when_query_is_missing(self):
+        activity = UserActivity(solved=[
+            solved(1, 1, 4, ["join"], 1, ""),
+            solved(2, 1, 5, [], 2, ""),
+            solved(3, 1, 6, ["join"], 3, "SELECT * FROM soldier"),
+        ])
+        params = {"pattern": "join", "fallback_tag": "join"}
+        result = evaluate_rule("solved_query", params, 1, None, activity)
+        self.assertEqual(result.current, 1)
+        self.assertEqual(result.level_dates[1], at(1))
+
     def test_solved_tag_counts_only_tagged_tasks(self):
         activity = UserActivity(solved=[
             solved(1, 0, 1, ["easy"], 1),

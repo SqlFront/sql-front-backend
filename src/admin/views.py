@@ -86,13 +86,56 @@ class AchievementView(ModelView, model=Achievement):
     column_list = [
         Achievement.achievement_id,
         Achievement.category_name,
-        Achievement.icon,
+        Achievement.name,
+        Achievement.description,
+        Achievement.rule_type,
+        Achievement.rule_params,
+        Achievement.required_count,
+        Achievement.tiers,
+        Achievement.is_secret,
+        Achievement.is_hidden,
+    ]
+    column_details_list = [
+        Achievement.achievement_id,
+        Achievement.category_name,
         Achievement.name,
         Achievement.description,
         Achievement.historical_info,
-        Achievement.tag,
+        Achievement.hint,
+        Achievement.rule_type,
+        Achievement.rule_params,
         Achievement.required_count,
+        Achievement.tiers,
+        Achievement.is_secret,
+        Achievement.is_hidden,
     ]
+    form_columns = [
+        Achievement.category_name,
+        Achievement.name,
+        Achievement.description,
+        Achievement.historical_info,
+        Achievement.hint,
+        Achievement.rule_type,
+        Achievement.rule_params,
+        Achievement.required_count,
+        Achievement.tiers,
+        Achievement.is_secret,
+        Achievement.is_hidden,
+    ]
+    column_labels = {
+        Achievement.achievement_id: "ID",
+        Achievement.category_name: "Категория",
+        Achievement.name: "Название",
+        Achievement.description: "Условие",
+        Achievement.historical_info: "Историческая справка",
+        Achievement.hint: "Подсказка для секретного",
+        Achievement.rule_type: "Тип правила",
+        Achievement.rule_params: "Параметры правила (JSON)",
+        Achievement.required_count: "Нужно выполнить",
+        Achievement.tiers: "Пороги степеней (JSON)",
+        Achievement.is_secret: "Секретное",
+        Achievement.is_hidden: "Скрыто",
+    }
     column_searchable_list = [
         Achievement.achievement_id,
         Achievement.category_name,
@@ -102,6 +145,7 @@ class AchievementView(ModelView, model=Achievement):
         Achievement.achievement_id,
         Achievement.category_name,
         Achievement.name,
+        Achievement.rule_type,
         Achievement.required_count,
     ]
     column_default_sort = (Achievement.achievement_id, False)

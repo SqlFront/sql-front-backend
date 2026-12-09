@@ -8,6 +8,12 @@ from src.schemas.quest import QuestRunRequest, QuestSubmitRequest
 from src.utils.sql_executor import SQLExecutor
 
 
+def achievement_repo_mock():
+    repo = MagicMock()
+    repo.evaluate = AsyncMock(return_value=[])
+    return repo
+
+
 class TestSanitizeQuestQuery(unittest.TestCase):
     def test_semicolon_at_end(self):
         self.assertEqual(sanitize_quest_query("SELECT id FROM map;"), "SELECT id FROM map")
@@ -259,7 +265,7 @@ class TestQuestEndpoints(unittest.IsolatedAsyncioTestCase):
         db_mock.add = MagicMock()
         req = QuestSubmitRequest(scene_id="chapter_1", sql_query="SELECT * FROM map WHERE id = 1 ; ")
 
-        res = await submit_quest_solution("hope", req, user, mock_repo, db_mock)
+        res = await submit_quest_solution("hope", req, user, mock_repo, db_mock, achievement_repo_mock())
         self.assertTrue(res["is_correct"])
         mock_sql_executor.execute_sql.assert_awaited_once_with(
             "SELECT * FROM map WHERE id = 1", allow_star=True
@@ -302,7 +308,7 @@ class TestQuestEndpoints(unittest.IsolatedAsyncioTestCase):
         db_mock.add = MagicMock()
         req = QuestSubmitRequest(scene_id="chapter_4", sql_query="UPDATE decision SET result = 1 ;  ")
 
-        res = await submit_quest_solution("hope", req, user, mock_repo, db_mock)
+        res = await submit_quest_solution("hope", req, user, mock_repo, db_mock, achievement_repo_mock())
         self.assertTrue(res["is_correct"])
         mock_sql_executor.simulate_update.assert_awaited_once_with(
             "UPDATE decision SET result = 1", allowed_tables=["decision"]
@@ -348,7 +354,7 @@ class TestQuestEndpoints(unittest.IsolatedAsyncioTestCase):
         query = "UPDATE items SET assigned_to = 'Sasha' WHERE weight <= 2; UPDATE items SET assigned_to = 'Grisha' WHERE weight > 2;"
         req = QuestSubmitRequest(scene_id="chapter_5_1_20_1", sql_query=query)
 
-        res = await submit_quest_solution("hope", req, user, mock_repo, db_mock)
+        res = await submit_quest_solution("hope", req, user, mock_repo, db_mock, achievement_repo_mock())
         self.assertTrue(res["is_correct"])
         self.assertEqual(res["points"]["earned"], 100)
         mock_sql_executor.simulate_update.assert_awaited_once_with(
@@ -391,7 +397,7 @@ class TestQuestEndpoints(unittest.IsolatedAsyncioTestCase):
         query = "UPDATE items SET assigned_to = 'Sasha' WHERE 1 = 0;"
         req = QuestSubmitRequest(scene_id="chapter_5_1_20_1", sql_query=query)
 
-        res = await submit_quest_solution("hope", req, user, mock_repo, db_mock)
+        res = await submit_quest_solution("hope", req, user, mock_repo, db_mock, achievement_repo_mock())
         self.assertFalse(res["is_correct"])
         self.assertEqual(res["points"]["penalty"], 10)
 
@@ -433,7 +439,7 @@ class TestQuestEndpoints(unittest.IsolatedAsyncioTestCase):
         query = "UPDATE track_segments SET status = 'damaged' WHERE bridge = 'NorthBridge' AND km_marker BETWEEN 120 AND 122;"
         req = QuestSubmitRequest(scene_id="chapter_5_2_2", sql_query=query)
 
-        res = await submit_quest_solution("hope", req, user, mock_repo, db_mock)
+        res = await submit_quest_solution("hope", req, user, mock_repo, db_mock, achievement_repo_mock())
         self.assertTrue(res["is_correct"])
         self.assertEqual(res["points"]["earned"], 100)
         mock_sql_executor.simulate_update.assert_awaited_once_with(
@@ -479,9 +485,86 @@ class TestQuestEndpoints(unittest.IsolatedAsyncioTestCase):
         query = "UPDATE track_segments SET status = 'damaged' WHERE km_marker BETWEEN 120 AND 122;"
         req = QuestSubmitRequest(scene_id="chapter_5_2_2", sql_query=query)
 
-        res = await submit_quest_solution("hope", req, user, mock_repo, db_mock)
+        res = await submit_quest_solution("hope", req, user, mock_repo, db_mock, achievement_repo_mock())
         self.assertFalse(res["is_correct"])
         self.assertEqual(res["points"]["penalty"], 10)
+        mock_scoring.deduct_points.assert_awaited_once_with(1, 10)
+
+    @patch("src.api.quests.sql_executor")
+    @patch("src.api.quests.ScoringService")
+    async def test_submit_quest_solution_no_penalty_for_already_solved_scene(self, mock_scoring_cls, mock_sql_executor):
+        mock_repo = MagicMock()
+        mock_repo.is_task_solved = AsyncMock(return_value=True)
+        mock_repo.get_user_current_scene = AsyncMock(return_value={
+            "scene_id": "chapter_1",
+            "is_branching": False,
+            "expected_result": {
+                "columns": ["id"],
+                "data": [[1]],
+            },
+        })
+
+        mock_scoring = MagicMock()
+        mock_scoring.deduct_points = AsyncMock()
+        mock_scoring_cls.return_value = mock_scoring
+
+        mock_sql_executor.execute_sql = AsyncMock(return_value={
+            "columns": ["id"],
+            "data": [[2]],
+            "row_count": 1,
+        })
+
+        user = SimpleNamespace(user_id=1)
+        db_mock = AsyncMock()
+        db_mock.add = MagicMock()
+        req = QuestSubmitRequest(scene_id="chapter_1", sql_query="SELECT id FROM map WHERE id = 2")
+        achievements = achievement_repo_mock()
+
+        res = await submit_quest_solution("hope", req, user, mock_repo, db_mock, achievements)
+        self.assertFalse(res["is_correct"])
+        self.assertEqual(res["points"], {"earned": 0, "penalty": 0})
+        mock_scoring.deduct_points.assert_not_awaited()
+        achievements.evaluate.assert_not_awaited()
+
+    @patch("src.api.quests.sql_executor")
+    @patch("src.api.quests.ScoringService")
+    async def test_submit_quest_solution_evaluates_achievements_via_dependency(self, mock_scoring_cls, mock_sql_executor):
+        mock_repo = MagicMock()
+        mock_repo.is_task_solved = AsyncMock(return_value=False)
+        mock_repo.get_user_current_scene = AsyncMock(return_value={
+            "scene_id": "chapter_1",
+            "is_branching": False,
+            "expected_result": {
+                "columns": ["id"],
+                "data": [[1]],
+            },
+        })
+        mock_repo.submit_answer = AsyncMock(return_value={"status": "success"})
+        mock_repo.mark_task_solved = AsyncMock()
+
+        mock_scoring = MagicMock()
+        mock_scoring.add_points = AsyncMock()
+        mock_scoring_cls.return_value = mock_scoring
+
+        mock_sql_executor.execute_sql = AsyncMock(return_value={
+            "columns": ["id"],
+            "data": [[1]],
+            "row_count": 1,
+        })
+
+        user = SimpleNamespace(user_id=1)
+        db_mock = AsyncMock()
+        db_mock.add = MagicMock()
+        req = QuestSubmitRequest(scene_id="chapter_1", sql_query="SELECT id FROM map WHERE id = 1")
+        achievements = achievement_repo_mock()
+        achievements.evaluate = AsyncMock(side_effect=RuntimeError("boom"))
+
+        with self.assertLogs("api.quests", level="ERROR"):
+            res = await submit_quest_solution("hope", req, user, mock_repo, db_mock, achievements)
+        self.assertTrue(res["is_correct"])
+        self.assertEqual(res["awarded_achievements"], [])
+        achievements.evaluate.assert_awaited_once_with(1)
+        db_mock.rollback.assert_awaited()
 
 
 class TestSQLExecutorUpdateValidation(unittest.TestCase):

@@ -1,6 +1,6 @@
 from typing import List
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class RatingAchievement(BaseModel):
@@ -9,15 +9,14 @@ class RatingAchievement(BaseModel):
 
 
 class UserRating(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     login: str
     fullname: str | None
     group: str | None
     total_score: int
     place: int
     achievements: List[RatingAchievement] = []
-
-    class Config:
-        from_attributes = True
 
 
 class RatingResponse(BaseModel):
