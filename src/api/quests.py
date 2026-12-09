@@ -173,7 +173,8 @@ async def run_quest_sql(
             exp_res.get("query_type") == "UPDATE"
         )
         cleaned_query = sanitize_quest_query(request.sql_query)
-        if is_update_scene:
+        is_update_query = bool(re.match(r"^\s*UPDATE\b", cleaned_query, re.IGNORECASE))
+        if is_update_scene and is_update_query:
             target_table = exp_res.get("target_table")
             return await sql_executor.simulate_update(
                 cleaned_query,

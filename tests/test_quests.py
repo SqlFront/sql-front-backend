@@ -136,6 +136,34 @@ class TestQuestEndpoints(unittest.IsolatedAsyncioTestCase):
         )
 
     @patch("src.api.quests.sql_executor")
+    async def test_run_quest_sql_branching_scene_select_executes_select(self, mock_sql_executor):
+        mock_repo = MagicMock()
+        mock_repo.get_user_current_scene = AsyncMock(return_value={
+            "scene_id": "chapter_4",
+            "is_branching": True,
+            "expected_result": {
+                "query_type": "UPDATE",
+                "target_table": "decision",
+                "target_column": "result",
+            },
+        })
+        mock_sql_executor.execute_sql = AsyncMock(return_value={
+            "columns": ["result"],
+            "data": [[0]],
+            "row_count": 1,
+        })
+        mock_sql_executor.simulate_update = AsyncMock()
+
+        user = SimpleNamespace(user_id=1)
+        req = QuestRunRequest(scene_id="chapter_4", sql_query="SELECT * FROM decision;")
+
+        res = await run_quest_sql("hope", req, user, mock_repo)
+        self.assertEqual(res["columns"], ["result"])
+        self.assertEqual(res["data"], [[0]])
+        mock_sql_executor.execute_sql.assert_awaited_once_with("SELECT * FROM decision", allow_star=True)
+        mock_sql_executor.simulate_update.assert_not_awaited()
+
+    @patch("src.api.quests.sql_executor")
     async def test_run_quest_sql_items_update_simulates_update(self, mock_sql_executor):
         mock_repo = MagicMock()
         mock_repo.get_user_current_scene = AsyncMock(return_value={
@@ -495,6 +523,15 @@ class TestSQLExecutorUpdateValidation(unittest.TestCase):
             self.executor._validate_sql(query, allow_update=False)
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertIn("Запрещенная операция: UPDATE", ctx.exception.detail)
+
+
+class TestSQLExecutorSimulateUpdateAsync(unittest.IsolatedAsyncioTestCase):
+    async def test_simulate_update_rejects_select_only(self):
+        executor = SQLExecutor.__new__(SQLExecutor)
+        with self.assertRaises(HTTPException) as ctx:
+            await executor.simulate_update("SELECT result FROM decision;", allowed_tables=["decision"])
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("требуется запрос UPDATE", ctx.exception.detail)
 
 
 if __name__ == "__main__":

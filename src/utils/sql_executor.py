@@ -161,6 +161,13 @@ class SQLExecutor:
         """Безопасное выполнение UPDATE в изолированной транзакции с ROLLBACK и возвратом количества измененных строк."""
         sql_query = self._clean_query(sql_query)
         self._validate_sql(sql_query, allow_update=True, allowed_tables=allowed_tables)
+        parsed_statements = [
+            s for s in sqlglot.parse(sql_query, read="postgres") if s is not None
+        ]
+        if not parsed_statements or not any(s.key == "update" for s in parsed_statements):
+            raise HTTPException(
+                status_code=400, detail="Для этой задачи требуется запрос UPDATE"
+            )
         try:
             from src.utils.catalog_model import split_statements
 
