@@ -35,6 +35,9 @@ jobs:
     steps:
       - name: Deploy Backend and Stack
         run: |
+          set -euo pipefail
+          trap 'rm -f /tmp/Dockerfile.offline.*' EXIT
+
           echo "Updating deployment at /home/admin/sqlfront..."
           
           cd /home/admin/sqlfront/sql-backend
@@ -72,9 +75,9 @@ jobs:
 
           echo "Admin configuration verified in .env: ADMIN_USERNAME=$(grep '^ADMIN_USERNAME=' .env | cut -d= -f2-)"
           
-          # 1. Immediately ensure all containers are running (including nginx) to prevent 502
+          # 1. Immediately ensure existing containers are running (including nginx) to prevent 502
           echo "Ensuring existing containers are up..."
-          docker compose up -d || true
+          docker compose up -d --no-build || true
 
           # 2. Try setting reliable Docker registry mirrors if sudo is available
           if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
@@ -87,27 +90,78 @@ jobs:
             fi
           fi
 
-          # 3. Build containers without dropping old ones first
-          echo "Building containers (with retry and fallback)..."
-          BUILD_SUCCESS=false
-          for i in 1 2 3; do
-            echo "Build attempt $i of 3..."
-            if docker compose build; then
-              BUILD_SUCCESS=true
-              break
+          build_backend() {
+            echo "Building backend container..."
+            if docker compose build backend; then
+              echo "Backend built via standard Docker Compose build."
+              return 0
             fi
-            echo "Build attempt $i encountered an issue, retrying in 5 seconds..."
-            sleep 5
-          done
 
-          if [ "$BUILD_SUCCESS" != "true" ]; then
-            echo "Standard BuildKit build failed (likely Docker Hub timeout). Attempting legacy builder DOCKER_BUILDKIT=0..."
-            DOCKER_BUILDKIT=0 docker compose build || echo "Warning: build with DOCKER_BUILDKIT=0 failed, proceeding with current images"
+            echo "Standard backend build failed (likely Docker Hub DNS timeout). Building offline over current backend image..."
+            local target_image="backend-local"
+            local base_image_id
+            base_image_id=$(docker inspect --format='{{.Image}}' backend 2>/dev/null || docker images -q "$target_image" | head -n 1 || true)
+            if [ -z "$base_image_id" ]; then
+              echo "ERROR: No local backend base image found for offline rebuild!"
+              return 1
+            fi
+
+            docker tag "$base_image_id" backend-base-local:latest
+            local tmp_df="/tmp/Dockerfile.offline.backend.$$"
+            cat > "$tmp_df" <<'EOF'
+          FROM backend-base-local:latest
+          USER root
+          WORKDIR /app
+          RUN rm -rf /app/src /app/migrations /app/content /app/templates /app/tests
+          COPY --chown=appuser:appuser . /app
+          USER appuser
+          EOF
+
+            DOCKER_BUILDKIT=0 docker build --pull=false -f "$tmp_df" -t "$target_image" /home/admin/sqlfront/sql-backend
+            rm -f "$tmp_df"
+          }
+
+          build_frontend() {
+            echo "Building frontend container..."
+            if docker compose build frontend; then
+              echo "Frontend built via standard Docker Compose build."
+              return 0
+            fi
+
+            echo "Standard frontend build failed (likely Docker Hub DNS timeout). Building offline over current frontend image..."
+            local target_image
+            target_image=$(docker compose config --images 2>/dev/null | grep -E 'frontend(:|$)' | head -n 1 || true)
+            target_image="${target_image:-sql-backend-frontend}"
+            local base_image_id
+            base_image_id=$(docker inspect --format='{{.Image}}' frontend 2>/dev/null || docker images -q "$target_image" | head -n 1 || true)
+            if [ -z "$base_image_id" ]; then
+              echo "ERROR: No local frontend base image found for offline rebuild!"
+              return 1
+            fi
+
+            docker tag "$base_image_id" frontend-base-local:latest
+            local tmp_df="/tmp/Dockerfile.offline.frontend.$$"
+            cat > "$tmp_df" <<'EOF'
+          FROM frontend-base-local:latest
+          WORKDIR /app
+          RUN rm -rf /app/src /app/public /app/.next
+          COPY . /app
+          RUN yarn build
+          EOF
+
+            DOCKER_BUILDKIT=0 docker build --pull=false -f "$tmp_df" -t "$target_image" /home/admin/sqlfront/sql-frontend
+            rm -f "$tmp_df"
+          }
+
+          # 3. Build containers without dropping old ones first (fail loudly if even offline fallback fails)
+          build_backend
+          if [ -d "/home/admin/sqlfront/sql-frontend" ]; then
+            build_frontend
           fi
 
           # 4. Restart all containers with newly built images
           echo "Restarting containers..."
-          docker compose up -d --remove-orphans
+          docker compose up -d --no-build --remove-orphans
           
           echo "Waiting 10 seconds for services to initialize..."
           sleep 10
