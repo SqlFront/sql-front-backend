@@ -99,7 +99,6 @@ class AchievementAdmin(ModelView, model=Achievement):
     column_list = [
         Achievement.achievement_id,
         Achievement.category_name,
-        Achievement.icon,
         Achievement.name,
         Achievement.description,
         Achievement.historical_info,

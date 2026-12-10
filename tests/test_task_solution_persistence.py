@@ -344,6 +344,7 @@ class TestTaskApiSolutionPersistence(unittest.IsolatedAsyncioTestCase):
             request=SQLRequest(sql_query=submitted_query),
             current_user=current_user,
             db=db_session,
+            achievement_repo=SimpleNamespace(evaluate=AsyncMock(return_value=[])),
         )
 
         self.assertTrue(result["is_correct"])

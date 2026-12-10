@@ -1,5 +1,6 @@
 import bcrypt
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.achievement import Achievement, UsersAchievements
@@ -87,96 +88,78 @@ class UserRepository:
         await self.session.commit()
         return user
 
-    async def get_top_users(self, limit: int = 10) -> list[dict]:
+    @staticmethod
+    def _rating_query():
         achievements_subq = (
-            select(UsersAchievements.user_id, Achievement.icon)
+            select(UsersAchievements.user_id, Achievement.achievement_id, Achievement.name)
             .join(
                 Achievement,
                 Achievement.achievement_id == UsersAchievements.achievement_id,
             )
-            .where(Achievement.category_name.like("Техническое мастерство"))
+            .where(
+                (Achievement.category_name == "Мастерство")
+                & (Achievement.is_hidden.is_(False))
+                & (Achievement.is_secret.is_(False))
+            )
             .subquery()
         )
         user_achievements = (
             select(
                 achievements_subq.c.user_id,
-                func.array_agg(achievements_subq.c.icon).label("tech_icons"),
+                func.array_agg(
+                    aggregate_order_by(
+                        achievements_subq.c.achievement_id,
+                        achievements_subq.c.achievement_id,
+                    )
+                ).label("tech_ids"),
+                func.array_agg(
+                    aggregate_order_by(
+                        achievements_subq.c.name,
+                        achievements_subq.c.achievement_id,
+                    )
+                ).label("tech_names"),
             )
             .group_by(achievements_subq.c.user_id)
             .subquery()
         )
-        result = await self.session.execute(
+        return (
             select(
                 User.user_id,
                 User.login,
                 User.fullname,
                 User.group,
                 User.total_score,
-                user_achievements.c.tech_icons,
+                user_achievements.c.tech_ids,
+                user_achievements.c.tech_names,
             )
             .outerjoin(user_achievements, user_achievements.c.user_id == User.user_id)
             .order_by(User.total_score.desc())
-            .limit(limit)
         )
-        users = []
-        for idx, row in enumerate(result.all(), 1):
-            users.append(
-                {
-                    "login": row.login,
-                    "fullname": row.fullname,
-                    "group": row.group,
-                    "total_score": row.total_score,
-                    "place": idx,
-                    "achievement_icons": row.tech_icons if row.tech_icons else [],
-                }
-            )
-        return users
+
+    @staticmethod
+    def _rating_row(row, place: int) -> dict:
+        return {
+            "login": row.login,
+            "fullname": row.fullname,
+            "group": row.group,
+            "total_score": row.total_score,
+            "place": place,
+            "achievements": [
+                {"achievement_id": achievement_id, "name": name}
+                for achievement_id, name in zip(row.tech_ids or [], row.tech_names or [])
+            ],
+        }
+
+    async def get_top_users(self, limit: int = 10) -> list[dict]:
+        result = await self.session.execute(self._rating_query().limit(limit))
+        return [self._rating_row(row, place) for place, row in enumerate(result.all(), 1)]
 
     async def get_user_place(self, user_id: int) -> dict:
-        achievements_subq = (
-            select(UsersAchievements.user_id, Achievement.icon)
-            .join(
-                Achievement,
-                Achievement.achievement_id == UsersAchievements.achievement_id,
-            )
-            .where(Achievement.category_name.like("Техническое мастерство"))
-            .subquery()
-        )
-        user_achievements = (
-            select(
-                achievements_subq.c.user_id,
-                func.array_agg(achievements_subq.c.icon).label("tech_icons"),
-            )
-            .group_by(achievements_subq.c.user_id)
-            .subquery()
-        )
-        all_users_query = (
-            select(
-                User.user_id,
-                User.login,
-                User.fullname,
-                User.group,
-                User.total_score,
-                user_achievements.c.tech_icons,
-            )
-            .outerjoin(user_achievements, user_achievements.c.user_id == User.user_id)
-            .order_by(User.total_score.desc())
-        )
-        result = await self.session.execute(all_users_query)
-        users = result.all()
-        user_data = None
-        for idx, row in enumerate(users, 1):
+        result = await self.session.execute(self._rating_query())
+        for place, row in enumerate(result.all(), 1):
             if row.user_id == user_id:
-                user_data = {
-                    "login": row.login,
-                    "fullname": row.fullname,
-                    "group": row.group,
-                    "total_score": row.total_score,
-                    "place": idx,
-                    "achievement_icons": row.tech_icons if row.tech_icons else [],
-                }
-                break
-        return user_data
+                return self._rating_row(row, place)
+        return None
 
     async def get_user_by_id(self, user_id: int) -> User | None:
         result = await self.session.execute(select(User).where(User.user_id == user_id))

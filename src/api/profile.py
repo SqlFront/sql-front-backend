@@ -1,12 +1,8 @@
-from typing import Dict, List
-
 from fastapi import APIRouter, Depends
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from src.models.achievement import Achievement, UsersAchievements
-from src.models.progress import UserProgress
 from src.models.user import User
 from src.schemas.user import UserPublic
 from src.utils.auth import get_current_user
@@ -44,37 +40,3 @@ async def get_my_progress(
         "mission4_solved": counts[4],
         "mission5_solved": counts[5],
     }
-
-
-@router.get("/achievements", summary="Имеющиеся ачивки")
-async def get_my_achievements(
-    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
-):
-    result = await db.execute(
-        select(
-            Achievement.category_name,
-            Achievement.icon,
-            Achievement.name,
-            Achievement.description,
-            Achievement.historical_info,
-        )
-        .join(UsersAchievements)
-        .where(UsersAchievements.user_id == current_user.user_id)
-    )
-    achievements = result.all()
-    grouped_achievements: Dict[str, List] = {}
-    for ach in achievements:
-        category = ach.category_name
-        achievement_data = {
-            "icon": ach.icon,
-            "name": ach.name,
-            "description": ach.description,
-            "historical_info": ach.historical_info,
-        }
-
-        if category not in grouped_achievements:
-            grouped_achievements[category] = []
-
-        grouped_achievements[category].append(achievement_data)
-
-    return grouped_achievements

@@ -1,4 +1,13 @@
-from sqlalchemy import Column, ForeignKey, Integer, PrimaryKeyConstraint, String
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    ForeignKey,
+    Integer,
+    PrimaryKeyConstraint,
+    String,
+)
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import relationship
 
 from database import Base
@@ -9,12 +18,17 @@ class Achievement(Base):
 
     achievement_id = Column(Integer, primary_key=True, index=True)
     category_name = Column(String, nullable=False)
-    icon = Column(String, nullable=False)
     name = Column(String, nullable=False)
     description = Column(String, nullable=False)
-    historical_info = Column(String, nullable=False)
+    historical_info = Column(String, nullable=True)
     tag = Column(String)
     required_count = Column(Integer)
+    rule_type = Column(String)
+    rule_params = Column(JSONB, nullable=False, default=dict)
+    tiers = Column(JSONB)
+    hint = Column(String)
+    is_secret = Column(Boolean, nullable=False, default=False)
+    is_hidden = Column(Boolean, nullable=False, default=False)
 
     users = relationship(
         "UsersAchievements", back_populates="achievement", cascade="all, delete-orphan"
@@ -37,6 +51,9 @@ class UsersAchievements(Base):
         ForeignKey("achievements.achievement_id", ondelete="CASCADE"),
         primary_key=True,
     )
+    awarded_at = Column(DateTime)
+    level = Column(Integer, nullable=False, default=1)
+    level_dates = Column(JSONB, nullable=False, default=dict)
 
     user = relationship("User", back_populates="achievements")
     achievement = relationship("Achievement", back_populates="users")

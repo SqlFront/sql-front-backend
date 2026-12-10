@@ -1,10 +1,14 @@
+import logging
+import re
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-import re
 
 from config import settings
 from database import get_db
+from src.api.dependencies import get_achievement_repository
 from src.models.user import User
+from src.repositories.achievement import AchievementRepository
 from src.repositories.quest import QuestRepository
 from src.schemas.quest import (
     QuestProgressResponse,
@@ -18,6 +22,8 @@ from src.utils.auth import get_current_user
 from src.utils.sql_executor import SQLExecutor
 from src.utils.quest_loader import QuestLoader
 from src.utils.scoring_service import ScoringService
+
+logger = logging.getLogger("api.quests")
 
 router = APIRouter(prefix="/api/quests", tags=["Квесты"])
 sql_executor = SQLExecutor(settings.QUEST_DATABASE_URL)
@@ -201,18 +207,12 @@ async def submit_quest_solution(
     current_user: User = Depends(get_current_user),
     repo: QuestRepository = Depends(get_quest_repository),
     db: AsyncSession = Depends(get_db),
+    achievement_repo: AchievementRepository = Depends(get_achievement_repository),
 ):
     scene = await repo.get_user_current_scene(current_user.user_id, quest_id)
     scene_id = scene["scene_id"]
     
     already_solved = await repo.is_task_solved(current_user.user_id, quest_id, scene_id)
-    if already_solved:
-        return {
-            "is_correct": True,
-            "points": {"earned": 0, "penalty": 0},
-            "is_quest_completed": False,
-            "message": "Задача уже решена"
-        }
 
     cleaned_query = sanitize_quest_query(request.sql_query)
     user_answer_value = ""
@@ -294,8 +294,9 @@ async def submit_quest_solution(
                 user_answer=user_answer_value,
                 is_correct=is_correct,
             )
-            await repo.mark_task_solved(current_user.user_id, quest_id, scene_id, cleaned_query)
-            await scoring_service.add_points(current_user.user_id, 100)
+            if not already_solved:
+                await repo.mark_task_solved(current_user.user_id, quest_id, scene_id, cleaned_query)
+                await scoring_service.add_points(current_user.user_id, 100)
             is_quest_completed = result.get("status") == "completed"
             
             # Log event
@@ -303,7 +304,8 @@ async def submit_quest_solution(
             event = UserEvent(user_id=current_user.user_id, event_type="quest_task_solved", payload={"quest_id": quest_id, "scene_id": scene_id, "is_correct": True})
             db.add(event)
         else:
-            await scoring_service.deduct_points(current_user.user_id, 10)
+            if not already_solved:
+                await scoring_service.deduct_points(current_user.user_id, 10)
             from src.models.user_event import UserEvent
             event = UserEvent(user_id=current_user.user_id, event_type="quest_task_failed", payload={"quest_id": quest_id, "scene_id": scene_id, "is_correct": False})
             db.add(event)
@@ -313,12 +315,34 @@ async def submit_quest_solution(
         await db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
+    awarded_achievements = []
+    if is_correct:
+        try:
+            awarded_achievements = await achievement_repo.evaluate(current_user.user_id)
+        except Exception:
+            logger.exception("Achievement evaluation failed")
+            await db.rollback()
+            awarded_achievements = []
+
     return {
         "is_correct": is_correct,
         "points": {
-            "earned": 100 if is_correct else 0,
-            "penalty": 0 if is_correct else 10,
+            "earned": 100 if is_correct and not already_solved else 0,
+            "penalty": 10 if not is_correct and not already_solved else 0,
         },
         "is_quest_completed": is_quest_completed,
-        "awarded_achievements": [],
+        "awarded_achievements": awarded_achievements,
     }
+
+
+@router.post(
+    "/{quest_id}/restart",
+    summary="Повторное прохождение завершённого квеста",
+)
+async def restart_quest(
+    quest_id: str,
+    current_user: User = Depends(get_current_user),
+    repo: QuestRepository = Depends(get_quest_repository),
+):
+    await repo.restart_quest(current_user.user_id, quest_id)
+    return {"status": "ok"}

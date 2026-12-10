@@ -284,6 +284,7 @@ class TestSubmitSQLQueryMission5Validation(unittest.IsolatedAsyncioTestCase):
             request=SQLRequest(sql_query=valid_query),
             current_user=user,
             db=db,
+            achievement_repo=SimpleNamespace(evaluate=AsyncMock(return_value=[])),
         )
 
         self.assertTrue(res["is_correct"])
