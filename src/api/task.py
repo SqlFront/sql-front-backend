@@ -24,7 +24,8 @@ from src.schemas.task import (
 from src.utils.schema_inspector import schema_inspector
 from src.utils.analytics import log_user_event
 from src.utils.auth import get_current_user
-from src.utils.sql_executor import SQLExecutor
+from src.utils.pg_error_formatter import format_pg_error
+from src.utils.sql_executor import SQLExecutor, SelectStarNotAllowedError
 from src.utils import catalog_model
 import logging
 import re
@@ -340,10 +341,11 @@ async def run_sql_query(
                 )
 
         return await sql_executor.execute_sql(request.sql_query, allow_star=True)
-    except HTTPException as e:
-        raise HTTPException(status_code=400, detail=f"Runtime error: {str(e.detail)}")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Unexpected error in run_sql_query")
+        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера")
 
 
 @router.post(
@@ -404,12 +406,15 @@ async def submit_sql_query(
                 is_correct = sorted(user_data) == sorted(expected_data)
             except TypeError:
                 is_correct = user_data == expected_data
+    except SelectStarNotAllowedError:
+        raise
     except HTTPException as e:
         is_correct = False
         hint = str(e.detail)
     except Exception as e:
+        logger.exception("Unexpected error during submit_sql_query execution")
         is_correct = False
-        hint = f"Ошибка выполнения запроса: {str(e)}"
+        hint = format_pg_error(e, logger=logger)
     try:
         if is_correct:
             result = await repo.check_and_reward_task(

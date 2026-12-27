@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
+import re
 
 import asyncpg
 from asyncpg.exceptions import QueryCanceledError
@@ -11,9 +12,45 @@ import sqlglot
 import sqlglot.expressions as exp
 
 from config import settings
+from src.utils.pg_error_formatter import extract_pg_message, format_pg_error
+
+
+class SelectStarNotAllowedError(HTTPException):
+    """Исключение для отклонения SELECT * при отправке решения без списания баллов."""
+
+    def __init__(
+        self,
+        status_code: int = 400,
+        detail: str = (
+            "Использование SELECT * запрещено при отправке решения "
+            "(кнопка «Отправить»): перечислите столбцы явно. Баллы не списаны."
+        ),
+    ):
+        super().__init__(status_code=status_code, detail=detail)
 
 
 class SQLExecutor:
+    FORBIDDEN_TABLES = frozenset(
+        {"user", "users", "password_hashes", "user_refresh_tokens", "user_events"}
+    )
+    FORBIDDEN_SYSTEM_FUNCTIONS = frozenset(
+        {"current_setting", "query_to_xml", "dblink"}
+    )
+    FORBIDDEN_INFO_FUNCTIONS = frozenset(
+        {"version", "current_user", "session_user", "inet_server_addr", "inet_server_port"}
+    )
+    FORBIDDEN_TABLE_ERROR = "Доступ к системной или запрещенной таблице запрещен"
+    _CONTEXTUAL_FORBIDDEN_TABLE_RE = re.compile(
+        r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+(?:[a-zA-Z_][\w]*\.)?\"?"
+        r"(?:users|password_hashes|user_refresh_tokens|user_events)\"?\b",
+        re.IGNORECASE,
+    )
+    _GRANT_REVOKE_FORBIDDEN_TABLE_RE = re.compile(
+        r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE|ON)\s+(?:[a-zA-Z_][\w]*\.)?\"?"
+        r"(?:users|password_hashes|user_refresh_tokens|user_events)\"?\b",
+        re.IGNORECASE,
+    )
+
     def __init__(self, db_url: str = settings.GAME_DATABASE_URL):
         self.engine = create_async_engine(db_url, isolation_level="AUTOCOMMIT")
         self.transaction_engine = create_async_engine(db_url) # For simulating updates
@@ -108,20 +145,20 @@ class SQLExecutor:
                         ],
                         "row_count": 1,
                     }
-            except QueryCanceledError:
+            except QueryCanceledError as e:
                 raise HTTPException(
-                    status_code=400, detail="Время выполнения запроса превышено"
+                    status_code=400, detail=format_pg_error(e)
                 )
             except StatementError as e:
                 raise HTTPException(
-                    status_code=400, detail=f"Ошибка выполнения: {str(e.orig)}"
+                    status_code=400, detail=format_pg_error(e)
                 )
             except HTTPException:
                 raise
             except Exception as e:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Непредвиденная ошибка базы данных: {str(e)}",
+                    detail=format_pg_error(e),
                 )
         try:
             async with self.engine.connect() as conn:
@@ -142,17 +179,19 @@ class SQLExecutor:
                         data.append(processed_row)
                     return {"columns": columns, "data": data, "row_count": len(data)}
                 return {"columns": [], "data": [], "row_count": result.rowcount}
-        except QueryCanceledError:
+        except QueryCanceledError as e:
             raise HTTPException(
-                status_code=400, detail="Время выполнения запроса превышено"
+                status_code=400, detail=format_pg_error(e)
             )
         except StatementError as e:
             raise HTTPException(
-                status_code=400, detail=f"Ошибка выполнения: {str(e.orig)}"
+                status_code=400, detail=format_pg_error(e)
             )
+        except HTTPException:
+            raise
         except Exception as e:
             raise HTTPException(
-                status_code=400, detail=f"Непредвиденная ошибка базы данных: {str(e)}"
+                status_code=400, detail=format_pg_error(e)
             )
 
     async def simulate_update(
@@ -191,19 +230,19 @@ class SQLExecutor:
                     "row_count": 1,
                     "affected_rows": total_rowcount,
                 }
-        except QueryCanceledError:
+        except QueryCanceledError as e:
             raise HTTPException(
-                status_code=400, detail="Время выполнения запроса превышено"
+                status_code=400, detail=format_pg_error(e)
             )
         except StatementError as e:
             raise HTTPException(
-                status_code=400, detail=f"Ошибка выполнения: {str(e.orig)}"
+                status_code=400, detail=format_pg_error(e)
             )
         except HTTPException:
             raise
         except Exception as e:
             raise HTTPException(
-                status_code=400, detail=f"Непредвиденная ошибка базы данных: {str(e)}"
+                status_code=400, detail=format_pg_error(e)
             )
 
     async def simulate_ddl(
@@ -237,10 +276,9 @@ class SQLExecutor:
                             await conn.execute(text(stmt))
             except Exception as e:
                 await conn.rollback()
-                orig = getattr(e, "orig", e)
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Ошибка выполнения DDL: {orig}",
+                    detail=f"Ошибка выполнения DDL: {format_pg_error(e)}",
                 )
 
             # Фаза 2: Выполнение проверочного скрипта (test_query)
@@ -287,9 +325,9 @@ class SQLExecutor:
                 await conn.rollback()
                 return res
 
-            except QueryCanceledError:
+            except QueryCanceledError as e:
                 raise HTTPException(
-                    status_code=400, detail="Время выполнения запроса превышено"
+                    status_code=400, detail=format_pg_error(e)
                 )
             except StatementError as e:
                 orig = e.orig
@@ -304,17 +342,20 @@ class SQLExecutor:
                         await conn.rollback()
                         return {
                             "columns": ["Результат"],
-                            "data": [["Исключение успешно перехвачено: " + str(orig)]],
+                            "data": [["Исключение успешно перехвачено: " + extract_pg_message(orig)]],
                             "row_count": 1,
                             "error_caught": True,
                         }
                     await conn.rollback()
                     raise HTTPException(
                         status_code=400,
-                        detail=f"Ожидалась ошибка валидации триггера (RAISE EXCEPTION), но возникла другая ошибка: {orig}",
+                        detail=(
+                            "Ожидалась ошибка валидации триггера (RAISE EXCEPTION), "
+                            f"но возникла другая ошибка: {format_pg_error(e)}"
+                        ),
                     )
                 raise HTTPException(
-                    status_code=400, detail=f"Ошибка выполнения: {str(orig)}"
+                    status_code=400, detail=format_pg_error(e)
                 )
             except HTTPException:
                 raise
@@ -331,17 +372,59 @@ class SQLExecutor:
                         await conn.rollback()
                         return {
                             "columns": ["Результат"],
-                            "data": [["Исключение успешно перехвачено: " + str(orig)]],
+                            "data": [["Исключение успешно перехвачено: " + extract_pg_message(orig)]],
                             "row_count": 1,
                             "error_caught": True,
                         }
                     await conn.rollback()
                     raise HTTPException(
                         status_code=400,
-                        detail=f"Ожидалась ошибка валидации триггера (RAISE EXCEPTION), но возникла другая ошибка: {orig}",
+                        detail=(
+                            "Ожидалась ошибка валидации триггера (RAISE EXCEPTION), "
+                            f"но возникла другая ошибка: {format_pg_error(e)}"
+                        ),
                     )
                 raise HTTPException(
-                    status_code=400, detail=f"Непредвиденная ошибка базы данных: {str(orig)}"
+                    status_code=400, detail=format_pg_error(e)
+                )
+
+    @classmethod
+    def _check_forbidden_tables_ast(cls, parsed: exp.Expression) -> None:
+        for table in parsed.find_all(exp.Table):
+            table_name = (table.name or "").lower()
+            schema_name = (table.db or "").lower()
+            if (
+                schema_name in ("pg_catalog", "information_schema")
+                or table_name.startswith("pg_")
+                or table_name.startswith("information_schema")
+                or table_name in cls.FORBIDDEN_TABLES
+            ):
+                raise HTTPException(status_code=400, detail=cls.FORBIDDEN_TABLE_ERROR)
+
+    @classmethod
+    def _check_forbidden_functions_ast(cls, parsed: exp.Expression) -> None:
+        for func in parsed.find_all(exp.Anonymous, exp.Func):
+            func_name = (
+                func.name
+                if isinstance(func, exp.Anonymous)
+                else (func.sql_name() if hasattr(func, "sql_name") else func.key)
+            )
+            func_name = (func_name or "").lower()
+            if (
+                (func_name.startswith("pg_") and func_name != "pg_sleep")
+                or func_name in cls.FORBIDDEN_SYSTEM_FUNCTIONS
+                or func_name in cls.FORBIDDEN_INFO_FUNCTIONS
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Вызов системной функции ({func_name}) запрещен",
+                )
+
+        for col in parsed.find_all(exp.Column):
+            if not col.table and col.name.lower() in ("session_user", "current_user"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Вызов системной функции ({col.name.lower()}) запрещен",
                 )
 
     def _validate_sql(
@@ -353,8 +436,6 @@ class SQLExecutor:
         allow_ddl: bool = False,
     ):
         """AST и лексическая проверка SQL-запроса на безопасность"""
-        import re
-
         if not sql_query or not sql_query.strip():
             raise HTTPException(status_code=400, detail="Пустой запрос")
 
@@ -378,14 +459,6 @@ class SQLExecutor:
                     detail="Запрещенная операция или доступ к системной таблице",
                 )
 
-        forbidden_tables = {"users", "password_hashes", "user_refresh_tokens", "user_events"}
-        for tbl in forbidden_tables:
-            if re.search(r"\b" + tbl + r"\b", clean_query, re.IGNORECASE):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Доступ к системной или запрещенной таблице ({tbl}) запрещен",
-                )
-
         if allow_ddl:
             ddl_match = re.match(
                 r"^\s*(?:CREATE|ALTER|DROP|GRANT|REVOKE|COMMENT)\b",
@@ -393,6 +466,32 @@ class SQLExecutor:
                 re.IGNORECASE,
             )
             if ddl_match:
+                try:
+                    ddl_statements = [
+                        s for s in sqlglot.parse(clean_query, read="postgres") if s is not None
+                    ]
+                except sqlglot.errors.ParseError:
+                    if self._CONTEXTUAL_FORBIDDEN_TABLE_RE.search(clean_query):
+                        raise HTTPException(
+                            status_code=400, detail=self.FORBIDDEN_TABLE_ERROR
+                        )
+                    return
+
+                for parsed in ddl_statements:
+                    if parsed.key == "command":
+                        cmd_name = str(parsed.this or "").strip().upper()
+                        cmd_text = parsed.sql(dialect="postgres")
+                        pattern = (
+                            self._GRANT_REVOKE_FORBIDDEN_TABLE_RE
+                            if cmd_name in ("GRANT", "REVOKE")
+                            else self._CONTEXTUAL_FORBIDDEN_TABLE_RE
+                        )
+                        if pattern.search(cmd_text):
+                            raise HTTPException(
+                                status_code=400, detail=self.FORBIDDEN_TABLE_ERROR
+                            )
+                    self._check_forbidden_functions_ast(parsed)
+                    self._check_forbidden_tables_ast(parsed)
                 return
 
         try:
@@ -411,6 +510,25 @@ class SQLExecutor:
 
         for parsed in statements:
             if parsed.key not in allowed_keys:
+                if parsed.key == "command":
+                    cmd = str(parsed.this or "").strip().upper()
+                    if not cmd:
+                        parts = clean_query.split(None, 1)
+                        cmd = parts[0].upper() if parts else ""
+                    if cmd in ("EXPLAIN", "SHOW", "SET"):
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Команда {cmd} в тренажере не поддерживается",
+                        )
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Данная команда в тренажере не поддерживается",
+                    )
+                if parsed.key == "set":
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Команда SET в тренажере не поддерживается",
+                    )
                 raise HTTPException(
                     status_code=400, detail=f"Запрещенная операция: {parsed.key.upper()}"
                 )
@@ -426,42 +544,25 @@ class SQLExecutor:
                         detail=f"Запрещенная модифицирующая операция ({forbidden_node.__name__.upper()}) в запросе",
                     )
 
-            for func in parsed.find_all(exp.Anonymous, exp.Func):
-                func_name = (
-                    func.name
-                    if isinstance(func, exp.Anonymous)
-                    else (func.sql_name() if hasattr(func, "sql_name") else func.key)
-                )
-                func_name = (func_name or "").lower()
-                if func_name.startswith("pg_") or func_name in ("current_setting", "query_to_xml", "dblink"):
-                    if func_name not in ("pg_sleep",):
-                        raise HTTPException(
-                            status_code=400,
-                            detail=f"Вызов системной функции ({func_name}) запрещен",
-                        )
+            self._check_forbidden_functions_ast(parsed)
 
             if not allow_star:
                 for node in parsed.find_all(exp.Star):
                     if not isinstance(node.parent, exp.Count):
-                        raise HTTPException(
+                        raise SelectStarNotAllowedError(
                             status_code=400,
-                            detail="Использование SELECT * запрещено при финальной отправке, перечислите столбцы явно",
+                            detail=(
+                                "Использование SELECT * запрещено при отправке решения "
+                                "(кнопка «Отправить»): перечислите столбцы явно. Баллы не списаны."
+                            ),
                         )
 
-            for table in parsed.find_all(exp.Table):
-                table_name = table.name.lower()
-                if (
-                    table_name.startswith("pg_")
-                    or table_name in ("user", "users")
-                    or table_name.startswith("information_schema")
-                ):
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Доступ к системной или запрещенной таблице ({table.name}) запрещен",
-                    )
+            self._check_forbidden_tables_ast(parsed)
 
-                if allow_update and allowed_tables and parsed.key == "update":
-                    if table_name not in [t.lower() for t in allowed_tables]:
+            if allow_update and allowed_tables and parsed.key == "update":
+                allowed_lower = [t.lower() for t in allowed_tables]
+                for table in parsed.find_all(exp.Table):
+                    if table.name.lower() not in allowed_lower:
                         raise HTTPException(
                             status_code=400,
                             detail=f"Обновление таблицы {table.name} не разрешено в этой задаче",

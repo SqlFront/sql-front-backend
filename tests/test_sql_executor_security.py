@@ -1,6 +1,11 @@
 import unittest
+from unittest.mock import AsyncMock, MagicMock
+
+import asyncpg
 from fastapi import HTTPException
-from src.utils.sql_executor import SQLExecutor
+from sqlalchemy.exc import StatementError
+
+from src.utils.sql_executor import SQLExecutor, SelectStarNotAllowedError
 
 
 class TestSQLExecutorSecurity(unittest.TestCase):
@@ -118,6 +123,213 @@ class TestSQLExecutorSecurity(unittest.TestCase):
         query = "UPDATE soldier SET full_name = 'Иванов Иван' WHERE id = 1;"
         # Should not raise exception when allow_update=True
         self.executor._validate_sql(query, allow_update=True)
+
+    def test_alias_users_column_allowed(self):
+        """E3: Alias named 'users' must not trigger forbidden table false positive."""
+        self.executor._validate_sql("SELECT count(*) AS users FROM soldier")
+
+    def test_forbidden_table_neutral_message_without_name_leak(self):
+        """SEC2: Forbidden table error must not disclose internal table names."""
+        cases = [
+            ("SELECT * FROM users", False),
+            ("SELECT id FROM public.users", False),
+            ("CREATE TABLE leak AS SELECT * FROM users;", True),
+            ("GRANT SELECT ON TABLE public.users TO scout", True),
+            ("REVOKE SELECT ON users FROM scout", True),
+            (
+                "CREATE OR REPLACE FUNCTION leak() RETURNS text AS $$ "
+                "BEGIN RETURN (SELECT login FROM users LIMIT 1); END; $$ LANGUAGE plpgsql;",
+                True,
+            ),
+        ]
+        for query, allow_ddl in cases:
+            with self.subTest(query=query, allow_ddl=allow_ddl):
+                with self.assertRaises(HTTPException) as ctx:
+                    self.executor._validate_sql(query, allow_ddl=allow_ddl, allow_star=True)
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.assertEqual(
+                    ctx.exception.detail,
+                    "Доступ к системной или запрещенной таблице запрещен",
+                )
+                self.assertNotIn("users", ctx.exception.detail.lower())
+
+    def test_comment_mentioning_users_in_literal_allowed_in_ddl(self):
+        """String literal mentioning 'on users' in COMMENT must pass DDL validation."""
+        self.executor._validate_sql(
+            "COMMENT ON TABLE podpolye.depots IS 'note on users'", allow_ddl=True
+        )
+
+    def test_explain_set_show_give_friendly_russian_messages(self):
+        """M0-77 / E4: EXPLAIN, SET, SHOW must not expose technical 'COMMAND' token."""
+        cases = [
+            (
+                "EXPLAIN SELECT equipment_type, SUM(quantity) FROM equipment GROUP BY equipment_type",
+                "Команда EXPLAIN в тренажере не поддерживается",
+            ),
+            ("SET search_path = public", "Команда SET в тренажере не поддерживается"),
+            ("SHOW search_path", "Команда SHOW в тренажере не поддерживается"),
+        ]
+        for query, expected_detail in cases:
+            with self.subTest(query=query):
+                with self.assertRaises(HTTPException) as ctx:
+                    self.executor._validate_sql(query)
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.assertEqual(ctx.exception.detail, expected_detail)
+                self.assertNotIn("COMMAND", ctx.exception.detail)
+
+    def test_forbidden_info_functions_blocked(self):
+        """SEC1: Information-disclosing PostgreSQL functions/keywords must be blocked."""
+        for query in (
+            "SELECT version()",
+            "SELECT pg_catalog.version()",
+            "SELECT current_user",
+            "SELECT current_user()",
+            "SELECT session_user",
+            "SELECT session_user()",
+            "SELECT inet_server_addr()",
+            "SELECT inet_server_port()",
+        ):
+            with self.subTest(query=query):
+                with self.assertRaises(HTTPException) as ctx:
+                    self.executor._validate_sql(query)
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.assertIn("Вызов системной функции", ctx.exception.detail)
+
+    def test_alias_session_user_and_current_user_allowed(self):
+        """Aliases named session_user or current_user must not be falsely blocked."""
+        self.executor._validate_sql("SELECT 1 AS session_user")
+        self.executor._validate_sql("SELECT 1 AS current_user")
+
+    def test_select_star_raises_specialized_exception_when_disallowed(self):
+        """M1-22 / M1-59: Disallowed SELECT * (including VALUES) raises SelectStarNotAllowedError."""
+        for query in (
+            "SELECT * FROM soldier",
+            "SELECT * FROM (VALUES (1, 'a')) AS t(id, name)",
+        ):
+            with self.subTest(query=query):
+                with self.assertRaises(SelectStarNotAllowedError) as ctx:
+                    self.executor._validate_sql(query, allow_star=False)
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.assertIn("Баллы не списаны", ctx.exception.detail)
+
+    def test_select_star_allowed_when_flag_true(self):
+        self.executor._validate_sql("SELECT * FROM soldier", allow_star=True)
+
+    def test_count_star_allowed_when_star_disallowed(self):
+        self.executor._validate_sql("SELECT COUNT(*) FROM soldier", allow_star=False)
+
+
+class _FakeAsyncpgError(Exception):
+    def __init__(self, message: str, sqlstate: str | None = None):
+        super().__init__(message)
+        self.message = message
+        if sqlstate is not None:
+            self.sqlstate = sqlstate
+
+
+class _FakeWrappedError(Exception):
+    def __init__(self, text: str, sqlstate: str | None = None, cause: BaseException | None = None):
+        super().__init__(text)
+        if sqlstate is not None:
+            self.sqlstate = sqlstate
+        if cause is not None:
+            self.__cause__ = cause
+
+
+class _AsyncContextManager:
+    def __init__(self, conn):
+        self._conn = conn
+
+    async def __aenter__(self):
+        return self._conn
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+class TestSQLExecutorErrorSanitization(unittest.IsolatedAsyncioTestCase):
+    async def test_execute_sql_sanitizes_insufficient_privilege_error(self):
+        cause = _FakeAsyncpgError("permission denied for table decision", sqlstate="42501")
+        orig = _FakeWrappedError(
+            "<class 'asyncpg.exceptions.InsufficientPrivilegeError'>: permission denied for table decision",
+            sqlstate="42501",
+            cause=cause,
+        )
+        stmt_err = StatementError("err", "SELECT * FROM decision", {}, orig)
+
+        conn = AsyncMock()
+        conn.execute = AsyncMock(side_effect=[None, stmt_err])
+
+        executor = SQLExecutor.__new__(SQLExecutor)
+        executor.engine = MagicMock()
+        executor.engine.connect.return_value = _AsyncContextManager(conn)
+
+        with self.assertRaises(HTTPException) as ctx:
+            await executor.execute_sql("SELECT * FROM decision", allow_star=True)
+
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(ctx.exception.detail, "Недостаточно прав для выполнения операции")
+        self.assertNotIn("asyncpg", ctx.exception.detail.lower())
+        self.assertNotIn("<class", ctx.exception.detail.lower())
+
+    async def test_simulate_ddl_preserves_prefix_and_cleans_raise_error(self):
+        # Phase 1 error preserves "Ошибка выполнения DDL:" and cleans stack
+        div_zero_cause = _FakeAsyncpgError("division by zero", sqlstate="22012")
+        div_zero_orig = _FakeWrappedError(
+            "<class 'asyncpg.exceptions.DivisionByZeroError'>: division by zero",
+            sqlstate="22012",
+            cause=div_zero_cause,
+        )
+        stmt_err_p1 = StatementError("err", "SELECT 1/0", {}, div_zero_orig)
+
+        conn_p1 = AsyncMock()
+        raw_conn_p1 = MagicMock()
+        raw_conn_p1.driver_connection = MagicMock()
+        raw_conn_p1.driver_connection.execute = AsyncMock(side_effect=stmt_err_p1)
+        conn_p1.get_raw_connection = AsyncMock(return_value=raw_conn_p1)
+
+        executor = SQLExecutor.__new__(SQLExecutor)
+        executor.transaction_engine = MagicMock()
+        executor.transaction_engine.begin.return_value = _AsyncContextManager(conn_p1)
+
+        with self.assertRaises(HTTPException) as ctx:
+            await executor.simulate_ddl("SELECT 1/0", "SELECT 1", expect_error=True)
+
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertTrue(ctx.exception.detail.startswith("Ошибка выполнения DDL:"))
+        self.assertIn("division by zero", ctx.exception.detail)
+        self.assertNotIn("asyncpg", ctx.exception.detail.lower())
+        self.assertNotIn("<class", ctx.exception.detail.lower())
+
+        # Phase 2 P0001 RaiseError returns error_caught=True without class leak
+        raise_cause = asyncpg.exceptions.RaiseError("Возраст призывника не может быть меньше 16 лет")
+        raise_orig = _FakeWrappedError(
+            "<class 'asyncpg.exceptions.RaiseError'>: Возраст призывника не может быть меньше 16 лет",
+            sqlstate="P0001",
+            cause=raise_cause,
+        )
+        stmt_err_p2 = StatementError("err", "INSERT INTO soldier ...", {}, raise_orig)
+
+        conn_p2 = AsyncMock()
+        raw_conn_p2 = MagicMock()
+        raw_conn_p2.driver_connection = MagicMock()
+        raw_conn_p2.driver_connection.execute = AsyncMock(return_value=None)
+        conn_p2.get_raw_connection = AsyncMock(return_value=raw_conn_p2)
+        conn_p2.execute = AsyncMock(side_effect=[None, stmt_err_p2])
+        executor.transaction_engine.begin.return_value = _AsyncContextManager(conn_p2)
+
+        res = await executor.simulate_ddl(
+            "CREATE OR REPLACE FUNCTION f() RETURNS trigger AS $$ BEGIN END; $$ LANGUAGE plpgsql;",
+            "INSERT INTO soldier VALUES (1);",
+            expect_error=True,
+        )
+        self.assertTrue(res["error_caught"])
+        self.assertEqual(
+            res["data"][0][0],
+            "Исключение успешно перехвачено: Возраст призывника не может быть меньше 16 лет",
+        )
+        self.assertNotIn("asyncpg", res["data"][0][0].lower())
+        self.assertNotIn("<class", res["data"][0][0].lower())
 
 
 if __name__ == "__main__":

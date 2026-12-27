@@ -566,6 +566,88 @@ class TestQuestEndpoints(unittest.IsolatedAsyncioTestCase):
         achievements.evaluate.assert_awaited_once_with(1)
         db_mock.rollback.assert_awaited()
 
+    @patch("src.api.quests.sql_executor")
+    async def test_run_quest_sql_no_double_prefix_and_no_asyncpg_leak(self, mock_sql_executor):
+        mock_repo = MagicMock()
+        mock_repo.get_user_current_scene = AsyncMock(return_value={
+            "scene_id": "chapter_4",
+            "is_branching": False,
+        })
+        mock_sql_executor.execute_sql = AsyncMock(
+            side_effect=HTTPException(
+                status_code=400,
+                detail="Ошибка выполнения: Недостаточно прав для выполнения операции",
+            )
+        )
+
+        user = SimpleNamespace(user_id=1)
+        req = QuestRunRequest(scene_id="chapter_4", sql_query="SELECT * FROM decision")
+
+        with self.assertRaises(HTTPException) as ctx:
+            await run_quest_sql("hope", req, user, mock_repo)
+
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertNotIn("Ошибка выполнения: Ошибка выполнения:", ctx.exception.detail)
+        self.assertNotIn("asyncpg", ctx.exception.detail.lower())
+        self.assertNotIn("<class", ctx.exception.detail.lower())
+
+    @patch("src.api.quests.sql_executor")
+    async def test_run_quest_sql_500_hides_internal_exception(self, mock_sql_executor):
+        mock_repo = MagicMock()
+        mock_repo.get_user_current_scene = AsyncMock(return_value={
+            "scene_id": "chapter_4",
+            "is_branching": False,
+        })
+        mock_sql_executor.execute_sql = AsyncMock(
+            side_effect=RuntimeError("<class 'asyncpg.exceptions.InsufficientPrivilegeError'>: secret")
+        )
+
+        user = SimpleNamespace(user_id=1)
+        req = QuestRunRequest(scene_id="chapter_4", sql_query="SELECT * FROM decision")
+
+        with self.assertLogs("api.quests", level="ERROR"):
+            with self.assertRaises(HTTPException) as ctx:
+                await run_quest_sql("hope", req, user, mock_repo)
+
+        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertEqual(ctx.exception.detail, "Внутренняя ошибка сервера")
+        self.assertNotIn("asyncpg", ctx.exception.detail.lower())
+        self.assertNotIn("secret", ctx.exception.detail.lower())
+
+    @patch("src.api.quests.sql_executor")
+    @patch("src.api.quests.ScoringService")
+    async def test_submit_quest_solution_500_hides_internal_exception(self, mock_scoring_cls, mock_sql_executor):
+        mock_repo = MagicMock()
+        mock_repo.is_task_solved = AsyncMock(return_value=False)
+        mock_repo.get_user_current_scene = AsyncMock(return_value={
+            "scene_id": "chapter_1",
+            "is_branching": False,
+            "expected_result": {"columns": ["id"], "data": [[1]]},
+        })
+        mock_repo.submit_answer = AsyncMock(return_value={"status": "success"})
+        mock_repo.mark_task_solved = AsyncMock()
+        mock_scoring = MagicMock()
+        mock_scoring.add_points = AsyncMock()
+        mock_scoring_cls.return_value = mock_scoring
+        mock_sql_executor.execute_sql = AsyncMock(return_value={"columns": ["id"], "data": [[1]], "row_count": 1})
+
+        user = SimpleNamespace(user_id=1)
+        db_mock = AsyncMock()
+        db_mock.add = MagicMock()
+        db_mock.commit = AsyncMock(
+            side_effect=RuntimeError("<class 'asyncpg.exceptions.PostgresError'>: internal db detail")
+        )
+        req = QuestSubmitRequest(scene_id="chapter_1", sql_query="SELECT id FROM map WHERE id = 1")
+
+        with self.assertLogs("api.quests", level="ERROR"):
+            with self.assertRaises(HTTPException) as ctx:
+                await submit_quest_solution("hope", req, user, mock_repo, db_mock, achievement_repo_mock())
+
+        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertEqual(ctx.exception.detail, "Внутренняя ошибка сервера")
+        self.assertNotIn("asyncpg", ctx.exception.detail.lower())
+        self.assertNotIn("internal db detail", ctx.exception.detail.lower())
+
 
 class TestSQLExecutorUpdateValidation(unittest.TestCase):
     def setUp(self):

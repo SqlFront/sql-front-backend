@@ -186,13 +186,12 @@ async def run_quest_sql(
                 allowed_tables=[target_table] if target_table else None,
             )
         return await sql_executor.execute_sql(cleaned_query, allow_star=True)
-    except HTTPException as e:
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Unexpected error in run_quest_sql")
         raise HTTPException(
-            status_code=400, detail=f"Ошибка выполнения: {str(e.detail)}"
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=500, detail=f"Внутренняя ошибка сервера: {str(e)}"
+            status_code=500, detail="Внутренняя ошибка сервера"
         )
 
 
@@ -311,9 +310,10 @@ async def submit_quest_solution(
             db.add(event)
         
         await db.commit()
-    except Exception as e:
+    except Exception:
         await db.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Unexpected error in submit_quest_solution")
+        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера")
 
     awarded_achievements = []
     if is_correct:

@@ -20,6 +20,7 @@ class UserView(ModelView, model=User):
         User.fullname,
         User.group,
         User.total_score,
+        User.is_test_account,
     ]
     column_searchable_list = [
         User.login,

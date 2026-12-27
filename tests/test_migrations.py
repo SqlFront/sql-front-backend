@@ -181,6 +181,16 @@ class TestMigrations(unittest.TestCase):
         self.assertIn('"fallback_tag": "join"', review_fixes)
         self.assertIn("DROP COLUMN IF EXISTS icon", review_fixes)
 
+    def test_exclude_test_accounts_rating_migration(self):
+        mig = MIGRATIONS_DIR / "users_db" / "018_exclude_test_accounts_rating.sql"
+        self.assertTrue(mig.exists(), "users_db migration 018 must exist")
+        content = mig.read_text(encoding="utf-8")
+        self.assertIn("018_exclude_test_accounts_rating.sql", content)
+        self.assertIn("ADD COLUMN IF NOT EXISTS is_test_account BOOLEAN NOT NULL DEFAULT FALSE", content)
+        self.assertIn("idx_users_rating_active", content)
+        self.assertIn("WHERE is_test_account = FALSE", content)
+        self.assertIn("SET is_test_account = TRUE", content)
+
 
 if __name__ == "__main__":
     unittest.main()
