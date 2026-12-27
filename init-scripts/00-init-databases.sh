@@ -123,3 +123,15 @@ psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" -d quest_db <<-EOSQL
     ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO sql_runner;
     ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO sql_runner;
 EOSQL
+
+echo "Creating quest_sandbox"
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" <<-EOSQL
+    CREATE DATABASE quest_sandbox;
+    CREATE ROLE quest_sandbox_creator NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION;
+    CREATE ROLE quest_sandbox_runner LOGIN PASSWORD '${SANDBOX_RUNNER_PASSWORD:-${RUNNER_PASSWORD}}' NOSUPERUSER NOCREATEDB CREATEROLE NOBYPASSRLS NOREPLICATION;
+    GRANT quest_sandbox_creator TO quest_sandbox_runner WITH ADMIN OPTION;
+    \c quest_sandbox
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    GRANT CREATE ON DATABASE quest_sandbox TO quest_sandbox_creator;
+    GRANT CONNECT ON DATABASE quest_sandbox TO quest_sandbox_runner;
+EOSQL
