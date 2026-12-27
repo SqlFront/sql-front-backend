@@ -317,7 +317,12 @@ class TestSQLExecutorErrorSanitization(unittest.IsolatedAsyncioTestCase):
         res = await executor.execute_sql("SELECT d, eff FROM soldier", schema="game_hidden")
         self.assertEqual(
             res,
-            {"columns": ["d", "eff"], "data": [["1941-06-22", 85.5]], "row_count": 1},
+            {
+                "columns": ["d", "eff"],
+                "data": [["1941-06-22", 85.5]],
+                "display_data": [["1941-06-22", "85.5"]],
+                "row_count": 1,
+            },
         )
         executed_sql = [str(call.args[0]) for call in conn.execute.await_args_list]
         self.assertEqual(
@@ -355,7 +360,12 @@ class TestSQLExecutorErrorSanitization(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             res,
-            {"columns": ["id", "eff"], "data": [[1, 90.0]], "row_count": 1},
+            {
+                "columns": ["id", "eff"],
+                "data": [[1, 90.0]],
+                "display_data": [["1", "90.0"]],
+                "row_count": 1,
+            },
         )
         executed_sql = [str(call.args[0]) for call in conn.execute.await_args_list]
         self.assertEqual(

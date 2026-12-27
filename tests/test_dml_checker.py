@@ -1184,7 +1184,13 @@ class TestTaskApiDMLIntegration(unittest.IsolatedAsyncioTestCase):
         model_task = SimpleNamespace(expected_result={"mode": "model", "reveal": "Checks grants"})
         self.assertEqual(
             _reveal_expected(model_task),
-            {"columns": ["Что проверяется:"], "data": [["Checks grants"]], "row_count": 1},
+            {
+                "mode": "model",
+                "checklist": ["Checks grants"],
+                "columns": ["Что проверяется:"],
+                "data": [["Checks grants"]],
+                "row_count": 1,
+            },
         )
         ddl_task = SimpleNamespace(
             expected_result={"mode": "ddl", "columns": ["res"], "data": [["ok"]]}

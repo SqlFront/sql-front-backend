@@ -62,10 +62,31 @@ def _reveal_expected(task):
     payload = task.expected_result
     if isinstance(payload, dict):
         if payload.get("mode") == "model":
+            checklist = [
+                item["title"].strip()
+                for item in payload.get("expect", [])
+                if isinstance(item, dict)
+                and isinstance(item.get("title"), str)
+                and item["title"].strip()
+            ]
+            reveal_clean = re.sub(
+                r"^\s*что\s+проверяется\s*:\s*",
+                "",
+                str(payload.get("reveal", "") or ""),
+                flags=re.IGNORECASE,
+            ).strip()
+            if not checklist and reveal_clean:
+                checklist = [
+                    part.strip().rstrip(".").strip()
+                    for part in reveal_clean.split(";")
+                    if part.strip().rstrip(".").strip()
+                ]
             return {
+                "mode": "model",
+                "checklist": checklist,
                 "columns": ["Что проверяется:"],
-                "data": [[payload.get("reveal", "")]],
-                "row_count": 1,
+                "data": [[item] for item in checklist] if checklist else [[reveal_clean]],
+                "row_count": len(checklist) if checklist else 1,
             }
         elif payload.get("mode") in ("ddl", "plpgsql"):
             if "columns" in payload and "data" in payload:
@@ -118,9 +139,31 @@ def _reveal_expected(task):
     description="Возвращает актуальный граф таблиц, колонок и связей из системного каталога PostgreSQL для отображения в ER-диаграмме",
     response_model=DatabaseSchemaResponse,
 )
-async def get_database_schema(refresh: bool = False, mission_id: Optional[int] = None):
+async def get_database_schema(
+    refresh: bool = False,
+    mission_id: Optional[int] = None,
+    task_id: Optional[int] = None,
+    db: AsyncSession = Depends(get_db),
+):
     try:
-        return await schema_inspector.get_schema(refresh=refresh, mission_id=mission_id)
+        if mission_id in (3, 4) and task_id is not None:
+            task = await TaskRepository(db).get_task_info(mission_id, task_id)
+            setup_statements = (
+                list((task.expected_result or {}).get("setup") or [])
+                if task and isinstance(task.expected_result, dict)
+                else []
+            )
+            return await schema_inspector.get_schema(
+                refresh=refresh,
+                mission_id=mission_id,
+                task_id=task_id,
+                setup_statements=setup_statements,
+            )
+        return await schema_inspector.get_schema(
+            refresh=refresh,
+            mission_id=mission_id,
+            task_id=task_id,
+        )
     except Exception as e:
         logger.error(f"Error fetching database schema: {e}")
         raise HTTPException(status_code=500, detail="Не удалось получить схему базы данных")
@@ -188,6 +231,16 @@ async def get_task_info(
                 difficulty = d
                 break
 
+    base_points = (
+        settings.TASK_POINTS[mission_id]
+        if 0 <= mission_id < len(settings.TASK_POINTS)
+        else 0
+    )
+    clue_cost = 0 if (is_solved or bool(has_clue1)) else int(base_points * 0.1)
+    expected_result_cost = (
+        0 if (is_solved or bool(has_clue2)) else int(base_points * 0.2)
+    )
+
     return {
         "task_id": task.task_id,
         "mission_id": task.mission_id,
@@ -202,6 +255,8 @@ async def get_task_info(
         "next": {"mission_id": next_mission_id, "task_id": next_task_id},
         "difficulty": difficulty,
         "user_solution": user_solution,
+        "clue_cost": clue_cost,
+        "expected_result_cost": expected_result_cost,
     }
 
 
@@ -353,7 +408,14 @@ async def run_sql_query(
             if exp_res.get("mode") == "model":
                 if settings.DDL_SANDBOX_BACKEND == "pg_sandbox":
                     try:
-                        return await pg_ddl_sandbox.run_ddl(sql_query, exp_res)
+                        res = await pg_ddl_sandbox.run_ddl(sql_query, exp_res)
+                        if (
+                            isinstance(res, dict)
+                            and res.get("columns") == ["Статус операции"]
+                            and "is_status" not in res
+                        ):
+                            res = {**res, "is_status": True}
+                        return res
                     except pg_ddl_sandbox.SandboxUnavailableError as exc:
                         logger.warning(
                             "PG DDL sandbox unavailable, falling back to catalog_model: %s",
@@ -397,6 +459,7 @@ async def run_sql_query(
                             ]
                         ],
                         "row_count": 1,
+                        "is_status": True,
                     }
                 return {
                     "columns": ["Статус операции"],
@@ -405,6 +468,7 @@ async def run_sql_query(
                         for idx, tag in enumerate(executed_tags, 1)
                     ],
                     "row_count": len(executed_tags),
+                    "is_status": True,
                 }
             elif exp_res.get("mode") in ("ddl", "plpgsql"):
                 test_cases = exp_res.get("test_cases")
@@ -485,6 +549,7 @@ async def submit_sql_query(
                 "columns": ["Статус операции"],
                 "data": [[hint if hint else "Решение успешно проверено"]],
                 "row_count": 1,
+                "is_status": True,
             }
         elif expected_result.get("mode") in ("ddl", "plpgsql"):
             test_cases = expected_result.get("test_cases")
@@ -643,6 +708,8 @@ async def submit_sql_query(
             "is_correct": is_correct,
             "columns": user_result.get("columns", []),
             "data": user_result.get("data", []),
+            "display_data": user_result.get("display_data"),
+            "is_status": bool(user_result.get("is_status", False)),
             "hint": hint,
         }
 

@@ -528,7 +528,7 @@ class TestMission3And4SandboxDispatch(unittest.IsolatedAsyncioTestCase):
             current_user=self.user,
             db=self.mock_db,
         )
-        self.assertEqual(res, expected)
+        self.assertEqual(res, {**expected, "is_status": True})
         mock_run_ddl.assert_awaited_once_with("CREATE SCHEMA podpolye", self.task.expected_result)
 
     @patch("src.api.task.log_user_event", new_callable=AsyncMock)

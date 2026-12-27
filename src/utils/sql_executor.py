@@ -1,4 +1,7 @@
+from datetime import date, datetime
+from decimal import Decimal
 import re
+from typing import Any
 
 import asyncpg
 from asyncpg.exceptions import QueryCanceledError
@@ -16,6 +19,19 @@ from src.utils.pg_error_formatter import (
     extract_sqlstate,
     format_pg_error,
 )
+
+
+def serialize_display_value(value: Any) -> str | None:
+    """Format DB scalar value for UI display, preserving PostgreSQL numeric scale."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return str(value)
 
 
 class SelectStarNotAllowedError(HTTPException):
@@ -180,6 +196,23 @@ class SQLExecutor:
     @staticmethod
     def _normalize_rows(rows: list[list]) -> list[list]:
         return [[serialize_sql_value(value) for value in row] for row in rows]
+
+    @staticmethod
+    def _build_display_rows(rows: list[list] | list[tuple]) -> list[list[str | None]]:
+        return [[serialize_display_value(value) for value in row] for row in rows]
+
+    @classmethod
+    def _format_row_result(cls, result) -> dict:
+        columns = list(result.keys())
+        raw_rows = [list(row) for row in result.fetchall()]
+        data = cls._normalize_rows(raw_rows)
+        display_data = cls._build_display_rows(raw_rows)
+        return {
+            "columns": columns,
+            "data": data,
+            "display_data": display_data,
+            "row_count": len(data),
+        }
 
     @classmethod
     def _rows_match(
@@ -381,14 +414,17 @@ class SQLExecutor:
                             await self._exec_ddl_block(conn, sql_query)
                             op_type = self._extract_operation_type(sql_query)
                             await conn.rollback()
+                            status_data = [
+                                [
+                                    f"Команда успешно выполнена: {op_type} (симуляция завершена успешно)"
+                                ]
+                            ]
                             return {
                                 "columns": ["Статус операции"],
-                                "data": [
-                                    [
-                                        f"Команда успешно выполнена: {op_type} (симуляция завершена успешно)"
-                                    ]
-                                ],
+                                "data": status_data,
+                                "display_data": self._build_display_rows(status_data),
                                 "row_count": 1,
+                                "is_status": True,
                             }
                         except Exception as inner_exc:
                             if self._is_invalid_cached_statement_error(inner_exc):
@@ -420,13 +456,13 @@ class SQLExecutor:
                             await conn.execute(text(f"SET LOCAL search_path TO {schema}"))
                         result = await conn.execute(text(sql_query))
                         if result.returns_rows:
-                            columns = list(result.keys())
-                            data = [
-                                [serialize_sql_value(value) for value in row]
-                                for row in result.fetchall()
-                            ]
-                            return {"columns": columns, "data": data, "row_count": len(data)}
-                        return {"columns": [], "data": [], "row_count": result.rowcount}
+                            return self._format_row_result(result)
+                        return {
+                            "columns": [],
+                            "data": [],
+                            "display_data": [],
+                            "row_count": result.rowcount,
+                        }
                     except Exception as inner_exc:
                         if self._is_invalid_cached_statement_error(inner_exc):
                             await self._invalidate_conn_safely(conn)
@@ -459,13 +495,13 @@ class SQLExecutor:
             await conn.execute(text(f"SET LOCAL search_path TO {schema}"))
             result = await conn.execute(text(sql_query))
             if result.returns_rows:
-                columns = list(result.keys())
-                data = [
-                    [serialize_sql_value(value) for value in row]
-                    for row in result.fetchall()
-                ]
-                return {"columns": columns, "data": data, "row_count": len(data)}
-            return {"columns": [], "data": [], "row_count": result.rowcount}
+                return self._format_row_result(result)
+            return {
+                "columns": [],
+                "data": [],
+                "display_data": [],
+                "row_count": result.rowcount,
+            }
 
     async def has_schema(self, schema_name: str) -> bool:
         """Проверить наличие схемы в pg_namespace с кешированием результата на инстансе."""
@@ -521,11 +557,14 @@ class SQLExecutor:
                                 if result.rowcount is not None and result.rowcount > 0:
                                     total_rowcount += result.rowcount
                         await conn.rollback()
+                        status_data = [["Симуляция UPDATE успешно выполнена", total_rowcount]]
                         return {
                             "columns": ["Статус операции", "Затронуто строк"],
-                            "data": [["Симуляция UPDATE успешно выполнена", total_rowcount]],
+                            "data": status_data,
+                            "display_data": self._build_display_rows(status_data),
                             "row_count": 1,
                             "affected_rows": total_rowcount,
+                            "is_status": True,
                         }
                     except Exception as inner_exc:
                         if self._is_invalid_cached_statement_error(inner_exc):
@@ -633,11 +672,9 @@ class SQLExecutor:
                         )
 
                     if last_result is not None and last_result.returns_rows:
-                        columns = list(last_result.keys())
-                        data = self._normalize_rows(
-                            [list(row) for row in last_result.fetchall()]
-                        )
-                        case_res = {"columns": columns, "data": data, "row_count": len(data)}
+                        case_res = self._format_row_result(last_result)
+                        columns = case_res["columns"]
+                        data = case_res["data"]
                         if expected_columns is not None and columns != expected_columns:
                             await sp.rollback()
                             raise HTTPException(
@@ -674,20 +711,26 @@ class SQLExecutor:
                 raise
 
         if first_caught_msg is not None:
+            status_data = [[f"Исключение успешно перехвачено: {first_caught_msg}"]]
             return {
                 "columns": ["Результат"],
-                "data": [[f"Исключение успешно перехвачено: {first_caught_msg}"]],
+                "data": status_data,
+                "display_data": self._build_display_rows(status_data),
                 "row_count": 1,
+                "is_status": True,
                 "all_cases_passed": True,
                 "error_caught": True,
             }
         chosen = first_non_empty or first_row_result
         if chosen is not None:
             return {**chosen, "all_cases_passed": True}
+        status_data = [["Все проверки успешно пройдены"]]
         return {
             "columns": ["Статус операции"],
-            "data": [["Все проверки успешно пройдены"]],
+            "data": status_data,
+            "display_data": self._build_display_rows(status_data),
             "row_count": 1,
+            "is_status": True,
             "all_cases_passed": True,
         }
 
@@ -709,19 +752,22 @@ class SQLExecutor:
                 return {
                     "columns": ["Ошибка"],
                     "data": [[msg]],
+                    "display_data": self._build_display_rows([[msg]]),
                     "row_count": 1,
+                    "is_status": True,
                 }
 
             if last_result is not None and last_result.returns_rows:
-                columns = list(last_result.keys())
-                data = self._normalize_rows([list(row) for row in last_result.fetchall()])
-                output = {"columns": columns, "data": data, "row_count": len(data)}
+                output = self._format_row_result(last_result)
             else:
                 affected = max(0, getattr(last_result, "rowcount", 0) or 0)
+                status_data = [[f"Команда выполнена успешно (затронуто строк: {affected})"]]
                 output = {
                     "columns": ["Статус операции"],
-                    "data": [[f"Команда выполнена успешно (затронуто строк: {affected})"]],
+                    "data": status_data,
+                    "display_data": self._build_display_rows(status_data),
                     "row_count": 1,
+                    "is_status": True,
                 }
             await debug_sp.rollback()
             return output
@@ -746,24 +792,28 @@ class SQLExecutor:
                 )
 
             if last_result and last_result.returns_rows:
-                columns = list(last_result.keys())
-                data = [
-                    [serialize_sql_value(value) for value in row]
-                    for row in last_result.fetchall()
-                ]
-                res = {"columns": columns, "data": data, "row_count": len(data)}
+                res = self._format_row_result(last_result)
             elif last_result:
-                res = {"columns": [], "data": [], "row_count": last_result.rowcount}
+                res = {
+                    "columns": [],
+                    "data": [],
+                    "display_data": [],
+                    "row_count": last_result.rowcount,
+                    "is_status": True,
+                }
             else:
                 op_type = self._extract_operation_type(ddl_query)
+                status_data = [
+                    [
+                        f"Команда успешно выполнена: {op_type} (симуляция завершена успешно)"
+                    ]
+                ]
                 res = {
                     "columns": ["Статус операции"],
-                    "data": [
-                        [
-                            f"Команда успешно выполнена: {op_type} (симуляция завершена успешно)"
-                        ]
-                    ],
+                    "data": status_data,
+                    "display_data": self._build_display_rows(status_data),
                     "row_count": 1,
+                    "is_status": True,
                 }
 
             await conn.rollback()
@@ -782,10 +832,13 @@ class SQLExecutor:
                 is_raise, err_msg = self._is_plpgsql_raise_exception(e)
                 if is_raise:
                     await conn.rollback()
+                    status_data = [["Исключение успешно перехвачено: " + err_msg]]
                     return {
                         "columns": ["Результат"],
-                        "data": [["Исключение успешно перехвачено: " + err_msg]],
+                        "data": status_data,
+                        "display_data": self._build_display_rows(status_data),
                         "row_count": 1,
+                        "is_status": True,
                         "error_caught": True,
                     }
                 await conn.rollback()
@@ -845,17 +898,14 @@ class SQLExecutor:
                                 for stmt in other_stmts:
                                     last_result = await conn.execute(text(stmt))
                                 if last_result is not None and last_result.returns_rows:
-                                    columns = list(last_result.keys())
-                                    data = self._normalize_rows(
-                                        [list(row) for row in last_result.fetchall()]
-                                    )
-                                    user_output = {
-                                        "columns": columns,
-                                        "data": data,
-                                        "row_count": len(data),
-                                    }
+                                    user_output = self._format_row_result(last_result)
                                 else:
-                                    user_output = {"columns": [], "data": [], "row_count": 0}
+                                    user_output = {
+                                        "columns": [],
+                                        "data": [],
+                                        "display_data": [],
+                                        "row_count": 0,
+                                    }
                                 return {
                                     **user_output,
                                     "user_output": user_output,
@@ -939,10 +989,13 @@ class SQLExecutor:
                         except HTTPException as test_exc:
                             await conn.rollback()
                             if preview_user_queries and user_output is not None:
+                                err_data = [[str(test_exc.detail)]]
                                 test_output = {
                                     "columns": ["Результат теста"],
-                                    "data": [[str(test_exc.detail)]],
+                                    "data": err_data,
+                                    "display_data": self._build_display_rows(err_data),
                                     "row_count": 1,
+                                    "is_status": True,
                                 }
                                 return {
                                     **user_output,
@@ -954,7 +1007,9 @@ class SQLExecutor:
                         test_output = {
                             "columns": test_res.get("columns", []),
                             "data": test_res.get("data", []),
+                            "display_data": test_res.get("display_data"),
                             "row_count": test_res.get("row_count", 0),
+                            "is_status": bool(test_res.get("is_status", False)),
                         }
                         if preview_user_queries and user_output is not None:
                             response = {
