@@ -204,6 +204,92 @@ class TestMigrations(unittest.TestCase):
         self.assertIn("GRANT USAGE ON SCHEMA podpolye TO commanders WITH GRANT OPTION", content)
         self.assertIn("FORCE ROW LEVEL SECURITY", content)
 
+    def test_qa_quest_hope_data_hygiene_migration(self):
+        import re
+
+        mig = MIGRATIONS_DIR / "quest_db" / "002_qa_quest_hope_data_hygiene.sql"
+        self.assertTrue(mig.exists(), "quest_db migration 002 must exist")
+        content = mig.read_text(encoding="utf-8")
+
+        # Must preserve idempotency without ON CONFLICT (is_sensitive has no PK/UNIQUE)
+        self.assertNotIn("ON CONFLICT", content.upper())
+        self.assertIn("WHERE NOT EXISTS", content.upper())
+        self.assertIn("COMMENT ON TABLE public.is_sensitive", content)
+        self.assertIn("regexp_replace(coordinates", content)
+        self.assertIn("WHERE coordinates ~ '^54\\.[0-9]{3} N 37\\.[0-9]{3} E$'", content)
+
+        # Must NOT touch chapter_5_* tables
+        for forbidden in (
+            "decision_factory",
+            "public.decision",
+            "public.shifts",
+            "public.guards",
+            "public.storages",
+            "public.explosives",
+            "public.checkpoints",
+            "public.routes",
+            "public.disguise_templates",
+            "public.disguises",
+            "public.items",
+            "public.train_schedule",
+            "public.track_segments",
+        ):
+            self.assertNotIn(forbidden, content)
+
+        # Q-18 reclassification and clarified civilian enterprises
+        self.assertIn("WHERE id IN (30, 66, 68, 69, 70, 76, 96, 98);", content)
+        self.assertIn("SET status = 'military'", content)
+        for cid in (35, 36, 86):
+            self.assertRegex(
+                content,
+                rf"гражданское предприятие, часть продукции реквизируется для нужд оккупационной администрации\.'\s+WHERE\s+id\s*=\s*{cid};",
+            )
+        self.assertIn("Теннисный корт: используется как военный склад.", content)
+
+        # Q-02, Q-07, Q-08, Q-17, Q-19 markers
+        self.assertIn("SET importance = 48 WHERE id = 3;", content)
+        self.assertIn("SET importance = 47 WHERE id = 4;", content)
+        self.assertIn("SET importance = 46 WHERE id = 27;", content)
+        self.assertIn("Арсенал №1: усиленная охрана, бетонные стены, прожекторы", content)
+        self.assertIn("Батарея реактивных миномётов", content)
+        self.assertIn("Секретный склад спецвооружения", content)
+        self.assertIn("53.193 N 30.573 E", content)
+        self.assertIn("Склад боеприпасов №2", content)
+        self.assertIn("Товарная ж/д станция", content)
+        self.assertIn("База ГСМ бронетехники", content)
+        self.assertIn("Узел шифрованной связи", content)
+
+        # Verify all 35 missing is_sensitive rows (66..100) are inserted and match backup dump
+        inserted_pairs = {
+            (int(mid), int(imp))
+            for mid, imp in re.findall(r"\((\d+),\s*(\d+)\)", content)
+            if 66 <= int(mid) <= 100
+        }
+        self.assertEqual({mid for mid, _ in inserted_pairs}, set(range(66, 101)))
+
+        backup_path = MIGRATIONS_DIR.parent / "backups" / "quest_db.sql"
+        backup_text = backup_path.read_text(encoding="utf-8")
+        self.assertIn("COMMENT ON TABLE public.is_sensitive", backup_text)
+        backup_sens = {
+            (int(mid), int(imp))
+            for mid, imp in re.findall(
+                r"INSERT INTO public\.is_sensitive VALUES\((\d+),(\d+)\);", backup_text
+            )
+        }
+        self.assertEqual(len(backup_sens), 100)
+        self.assertTrue(inserted_pairs.issubset(backup_sens))
+
+        for mid in (30, 66, 68, 69, 70, 76, 96, 98):
+            self.assertRegex(
+                backup_text,
+                rf"INSERT INTO public\.map VALUES\({mid},'[^']*','[^']*','53\.\d{{3}} N 30\.\d{{3}} E','military'\);",
+            )
+        for mid in (35, 36, 86):
+            self.assertRegex(
+                backup_text,
+                rf"INSERT INTO public\.map VALUES\({mid},'[^']*','[^']*','53\.\d{{3}} N 30\.\d{{3}} E','civilian'\);",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

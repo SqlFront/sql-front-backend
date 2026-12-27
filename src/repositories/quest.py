@@ -1,90 +1,18 @@
-from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional
 
 from fastapi import HTTPException
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.models.quest import UserQuestProgress
-from src.models.user import User
-from src.repositories.user import UserRepository
+from src.models.quest import QuestTaskSolved, UserQuestProgress
 from src.utils.quest_loader import QuestLoader
 
 
 class QuestRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
-
-    async def get_user_current_scene(self, user_id: int, quest_id: str) -> Dict:
-        """Получить текущую сцену пользователя (для отображения в UI)"""
-        progress = await self.session.execute(
-            select(UserQuestProgress.current_scene_id).where(
-                and_(
-                    UserQuestProgress.user_id == user_id,
-                    UserQuestProgress.quest_id == quest_id,
-                )
-            )
-        )
-        current_scene_id = progress.scalar()
-        if not current_scene_id:
-            raise HTTPException(status_code=404, detail="Квест не начат")
-
-        scene = await self.get_scene_by_id(quest_id, current_scene_id)
-
-        return {
-            "quest_id": quest_id,
-            "scene_id": scene.scene_id,
-            "legend": scene.legend,
-            "task": scene.task,
-            "has_clue": scene.has_clue,
-            "tags": scene.tags,
-            "is_branching": scene.is_branching,
-            "has_clue": scene.has_clue,
-        }
-
-    async def submit_answer(
-        self, user_id: int, quest_id: str, user_answer: str, is_correct: bool
-    ) -> Dict:
-        """Обработка ответа пользователя и переход к следующей сцене"""
-        progress = await self.session.execute(
-            select(UserQuestProgress).where(
-                and_(
-                    UserQuestProgress.user_id == user_id,
-                    UserQuestProgress.quest_id == quest_id,
-                )
-            )
-        )
-        progress = progress.scalars().first()
-        if not progress:
-            raise HTTPException(status_code=404, detail="Квест не начат")
-
-        current_scene = await self.get_scene_by_id(quest_id, progress.current_scene_id)
-
-        if current_scene.is_branching:
-            next_scene_id = current_scene.branches.get(
-                user_answer, current_scene.default_fail_scene
-            )
-        else:
-            next_scene_id = current_scene.next_scene_id
-
-        if not next_scene_id:
-            progress.completed_at = datetime.now()
-            await self.session.commit()
-            return {"status": "completed", "message": "Квест успешно завершен!"}
-
-        progress.current_scene_id = next_scene_id
-        await self.session.commit()
-
-        next_scene = await self.get_scene_by_id(quest_id, next_scene_id)
-        return {
-            "status": "success",
-            "next_scene_id": next_scene_id,
-            "legend": next_scene.legend,
-            "task": next_scene.task,
-            "is_final": next_scene.next_scene_id is None,
-        }
 
     async def _get_user_progress(
         self, user_id: int, quest_id: str
@@ -182,18 +110,37 @@ class QuestRepository:
     async def get_user_completed_quests(self, user_id: int) -> set[str]:
         """Возвращает множество ID завершенных квестов для пользователя."""
         result = await self.session.execute(
-            select(UserQuestProgress.quest_id)
-            .where(
+            select(UserQuestProgress.quest_id).where(
                 and_(
                     UserQuestProgress.user_id == user_id,
-                    UserQuestProgress.completed_at.isnot(None)
+                    UserQuestProgress.completed_at.isnot(None),
                 )
             )
         )
         return set(result.scalars().all())
 
+    async def get_user_quests_progress(
+        self, user_id: int
+    ) -> Dict[str, UserQuestProgress]:
+        """Возвращает прогресс всех начатых пользователем квестов по quest_id."""
+        result = await self.session.execute(
+            select(UserQuestProgress).where(UserQuestProgress.user_id == user_id)
+        )
+        return {p.quest_id: p for p in result.scalars().all()}
+
+    async def get_solved_counts_by_quest(self, user_id: int) -> Dict[str, int]:
+        """Возвращает количество уникальных решённых сцен по каждому quest_id."""
+        result = await self.session.execute(
+            select(
+                QuestTaskSolved.quest_id,
+                func.count(func.distinct(QuestTaskSolved.scene_id)),
+            )
+            .where(QuestTaskSolved.user_id == user_id)
+            .group_by(QuestTaskSolved.quest_id)
+        )
+        return {quest_id: int(count) for quest_id, count in result.all()}
+
     async def is_task_solved(self, user_id: int, quest_id: str, scene_id: str) -> bool:
-        from src.models.quest import QuestTaskSolved
         result = await self.session.execute(
             select(QuestTaskSolved).where(
                 and_(
@@ -205,20 +152,26 @@ class QuestRepository:
         )
         return result.scalars().first() is not None
 
-    async def mark_task_solved(self, user_id: int, quest_id: str, scene_id: str, user_query: str):
-        from src.models.quest import QuestTaskSolved
-        solved = QuestTaskSolved(user_id=user_id, quest_id=quest_id, scene_id=scene_id, user_query=user_query)
+    async def mark_task_solved(
+        self, user_id: int, quest_id: str, scene_id: str, user_query: str
+    ):
+        solved = QuestTaskSolved(
+            user_id=user_id,
+            quest_id=quest_id,
+            scene_id=scene_id,
+            user_query=user_query,
+        )
         self.session.add(solved)
 
     async def get_history(self, user_id: int, quest_id: str):
-        from src.models.quest import QuestTaskSolved
         result = await self.session.execute(
-            select(QuestTaskSolved).where(
+            select(QuestTaskSolved)
+            .where(
                 and_(
                     QuestTaskSolved.user_id == user_id,
                     QuestTaskSolved.quest_id == quest_id,
                 )
-            ).order_by(QuestTaskSolved.created_at)
+            )
+            .order_by(QuestTaskSolved.created_at)
         )
         return result.scalars().all()
-
