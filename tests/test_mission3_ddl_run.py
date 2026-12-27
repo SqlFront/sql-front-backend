@@ -4,8 +4,10 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
 
-from src.api.task import run_sql_query
+from config import settings
+from src.api.task import run_sql_query, submit_sql_query
 from src.schemas.task import SQLRequest
+from src.utils import pg_ddl_sandbox
 from src.utils.sql_executor import SQLExecutor
 
 
@@ -81,6 +83,9 @@ class TestMission3RunEndpoint(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.user = SimpleNamespace(user_id=1, total_score=100)
         self.mock_db = AsyncMock()
+        backend_patch = patch.object(settings, "DDL_SANDBOX_BACKEND", "catalog_model")
+        backend_patch.start()
+        self.addCleanup(backend_patch.stop)
 
     @patch("src.api.task.log_user_event", new_callable=AsyncMock)
     @patch("src.api.task.TaskRepository")
@@ -476,6 +481,184 @@ class TestMission3RunEndpoint(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertIn("Пустой запрос", ctx.exception.detail)
+
+
+class TestMission3And4SandboxDispatch(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.user = SimpleNamespace(user_id=7, total_score=200)
+        self.mock_db = AsyncMock()
+        self.mock_ach = AsyncMock()
+        self.mock_ach.evaluate.return_value = []
+        self.task = SimpleNamespace(
+            task_global_id=84,
+            mission_id=3,
+            task_id=1,
+            title="Создание схемы",
+            tags=["ddl", "schema"],
+            correct_query="CREATE SCHEMA podpolye",
+            expected_result={
+                "mode": "model",
+                "database": "quest_sandbox",
+                "setup": [],
+                "expect": [{"probe": "schema_exists", "args": {"name": "podpolye"}, "value": True}],
+            },
+        )
+        backend_patch = patch.object(settings, "DDL_SANDBOX_BACKEND", "pg_sandbox")
+        backend_patch.start()
+        self.addCleanup(backend_patch.stop)
+
+    @patch("src.api.task.log_user_event", new_callable=AsyncMock)
+    @patch("src.api.task.TaskRepository")
+    @patch("src.api.task.pg_ddl_sandbox.run_ddl", new_callable=AsyncMock)
+    async def test_run_dispatches_to_pg_sandbox(self, mock_run_ddl, mock_repo_class, mock_log):
+        mock_repo = AsyncMock()
+        mock_repo.get_task_info.return_value = self.task
+        mock_repo_class.return_value = mock_repo
+        expected = {
+            "columns": ["Статус операции"],
+            "data": [["Команда успешно выполнена: CREATE SCHEMA"]],
+            "row_count": 1,
+        }
+        mock_run_ddl.return_value = expected
+
+        res = await run_sql_query(
+            mission_id=3,
+            task_id=1,
+            request=SQLRequest(sql_query="CREATE SCHEMA podpolye"),
+            current_user=self.user,
+            db=self.mock_db,
+        )
+        self.assertEqual(res, expected)
+        mock_run_ddl.assert_awaited_once_with("CREATE SCHEMA podpolye", self.task.expected_result)
+
+    @patch("src.api.task.log_user_event", new_callable=AsyncMock)
+    @patch("src.api.task.TaskRepository")
+    @patch("src.api.task.pg_ddl_sandbox.run_ddl", new_callable=AsyncMock)
+    async def test_run_falls_back_to_catalog_model_on_unavailable(
+        self, mock_run_ddl, mock_repo_class, mock_log
+    ):
+        mock_repo = AsyncMock()
+        mock_repo.get_task_info.return_value = self.task
+        mock_repo_class.return_value = mock_repo
+        mock_run_ddl.side_effect = pg_ddl_sandbox.SandboxUnavailableError("connection refused")
+
+        with self.assertLogs("api.task", level="WARNING") as cm:
+            res = await run_sql_query(
+                mission_id=3,
+                task_id=1,
+                request=SQLRequest(sql_query="CREATE SCHEMA podpolye"),
+                current_user=self.user,
+                db=self.mock_db,
+            )
+        self.assertEqual(res["columns"], ["Статус операции"])
+        self.assertIn("симуляция завершена успешно", res["data"][0][0])
+        self.assertTrue(any("falling back to catalog_model" in m for m in cm.output))
+
+    @patch("src.api.task.catalog_model.Model")
+    @patch("src.api.task.log_user_event", new_callable=AsyncMock)
+    @patch("src.api.task.TaskRepository")
+    @patch("src.api.task.pg_ddl_sandbox.run_ddl", new_callable=AsyncMock)
+    async def test_run_does_not_fall_back_on_http_400(
+        self, mock_run_ddl, mock_repo_class, mock_log, mock_model
+    ):
+        mock_repo = AsyncMock()
+        mock_repo.get_task_info.return_value = self.task
+        mock_repo_class.return_value = mock_repo
+        mock_run_ddl.side_effect = HTTPException(status_code=400, detail="Синтаксическая ошибка [42601]")
+
+        with self.assertRaises(HTTPException) as ctx:
+            await run_sql_query(
+                mission_id=3,
+                task_id=1,
+                request=SQLRequest(sql_query="BAD SQL"),
+                current_user=self.user,
+                db=self.mock_db,
+            )
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(ctx.exception.detail, "Синтаксическая ошибка [42601]")
+        mock_model.assert_not_called()
+
+    @patch("src.api.task.log_user_event", new_callable=AsyncMock)
+    @patch("src.api.task.TaskRepository")
+    @patch("src.api.task.pg_ddl_sandbox.verify_ddl", new_callable=AsyncMock)
+    async def test_submit_dispatches_to_pg_sandbox_with_correct_query(
+        self, mock_verify_ddl, mock_repo_class, mock_log
+    ):
+        mock_repo = AsyncMock()
+        mock_repo.get_task_info.return_value = self.task
+        mock_repo.check_and_reward_task.return_value = {"points_earned": 300, "total_score": 500}
+        mock_repo_class.return_value = mock_repo
+        mock_verify_ddl.return_value = (True, "Проверка пройдена.")
+
+        res = await submit_sql_query(
+            mission_id=3,
+            task_id=1,
+            request=SQLRequest(sql_query="CREATE SCHEMA podpolye"),
+            current_user=self.user,
+            db=self.mock_db,
+            achievement_repo=self.mock_ach,
+        )
+        mock_verify_ddl.assert_awaited_once_with(
+            "CREATE SCHEMA podpolye",
+            self.task.expected_result,
+            correct_query="CREATE SCHEMA podpolye",
+        )
+        self.assertTrue(res["is_correct"])
+        self.assertEqual(res["hint"], "Проверка пройдена.")
+        self.assertEqual(res["columns"], ["Статус операции"])
+        self.assertEqual(res["data"], [["Проверка пройдена."]])
+
+    @patch("src.api.task.catalog_model.verify")
+    @patch("src.api.task.log_user_event", new_callable=AsyncMock)
+    @patch("src.api.task.TaskRepository")
+    @patch("src.api.task.pg_ddl_sandbox.verify_ddl", new_callable=AsyncMock)
+    async def test_submit_falls_back_to_catalog_model_on_unavailable(
+        self, mock_verify_ddl, mock_repo_class, mock_log, mock_cat_verify
+    ):
+        mock_repo = AsyncMock()
+        mock_repo.get_task_info.return_value = self.task
+        mock_repo.check_and_reward_task.return_value = {"points_earned": 300, "total_score": 500}
+        mock_repo_class.return_value = mock_repo
+        mock_verify_ddl.side_effect = pg_ddl_sandbox.SandboxUnavailableError("sandbox down")
+        mock_cat_verify.return_value = (True, "Проверка пройдена.")
+
+        with self.assertLogs("api.task", level="WARNING") as cm:
+            res = await submit_sql_query(
+                mission_id=3,
+                task_id=1,
+                request=SQLRequest(sql_query="CREATE SCHEMA podpolye"),
+                current_user=self.user,
+                db=self.mock_db,
+                achievement_repo=self.mock_ach,
+            )
+        mock_cat_verify.assert_called_once_with("CREATE SCHEMA podpolye", self.task.expected_result)
+        self.assertTrue(res["is_correct"])
+        self.assertTrue(any("falling back to catalog_model" in m for m in cm.output))
+
+    @patch("src.api.task.catalog_model.verify")
+    @patch("src.api.task.log_user_event", new_callable=AsyncMock)
+    @patch("src.api.task.TaskRepository")
+    @patch("src.api.task.pg_ddl_sandbox.verify_ddl", new_callable=AsyncMock)
+    async def test_submit_does_not_fall_back_on_http_400(
+        self, mock_verify_ddl, mock_repo_class, mock_log, mock_cat_verify
+    ):
+        mock_repo = AsyncMock()
+        mock_repo.get_task_info.return_value = self.task
+        mock_repo.check_and_reward_task.return_value = {"points_earned": 0, "total_score": 200}
+        mock_repo_class.return_value = mock_repo
+        mock_verify_ddl.side_effect = HTTPException(status_code=400, detail="Запрещённая операция")
+
+        res = await submit_sql_query(
+            mission_id=3,
+            task_id=1,
+            request=SQLRequest(sql_query="BAD SQL"),
+            current_user=self.user,
+            db=self.mock_db,
+            achievement_repo=self.mock_ach,
+        )
+        self.assertFalse(res["is_correct"])
+        self.assertEqual(res["hint"], "Запрещённая операция")
+        mock_cat_verify.assert_not_called()
 
 
 if __name__ == "__main__":

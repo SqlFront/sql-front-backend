@@ -35,7 +35,7 @@ from src.utils.sql_executor import (
     SQLExecutor,
     SelectStarNotAllowedError,
 )
-from src.utils import catalog_model
+from src.utils import catalog_model, pg_ddl_sandbox
 import logging
 import re
 from typing import Optional
@@ -351,6 +351,14 @@ async def run_sql_query(
                     )
 
             if exp_res.get("mode") == "model":
+                if settings.DDL_SANDBOX_BACKEND == "pg_sandbox":
+                    try:
+                        return await pg_ddl_sandbox.run_ddl(sql_query, exp_res)
+                    except pg_ddl_sandbox.SandboxUnavailableError as exc:
+                        logger.warning(
+                            "PG DDL sandbox unavailable, falling back to catalog_model: %s",
+                            exc,
+                        )
                 model = catalog_model.Model(
                     exp_res.get("database", "quest_sandbox"),
                     allow_dml_inspection=True,
@@ -454,7 +462,25 @@ async def submit_sql_query(
     user_result = {}
     try:
         if expected_result.get("mode") == "model":
-            is_correct, hint = catalog_model.verify(request.sql_query, expected_result)
+            if settings.DDL_SANDBOX_BACKEND == "pg_sandbox":
+                try:
+                    is_correct, hint = await pg_ddl_sandbox.verify_ddl(
+                        request.sql_query,
+                        expected_result,
+                        correct_query=getattr(task, "correct_query", None),
+                    )
+                except pg_ddl_sandbox.SandboxUnavailableError as exc:
+                    logger.warning(
+                        "PG DDL sandbox unavailable, falling back to catalog_model: %s",
+                        exc,
+                    )
+                    is_correct, hint = catalog_model.verify(
+                        request.sql_query, expected_result
+                    )
+            else:
+                is_correct, hint = catalog_model.verify(
+                    request.sql_query, expected_result
+                )
             user_result = {
                 "columns": ["Статус операции"],
                 "data": [[hint if hint else "Решение успешно проверено"]],

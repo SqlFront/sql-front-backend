@@ -4,12 +4,15 @@ import os
 import re
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import asyncpg
 from fastapi import HTTPException
 
 import config
+from src.api.task import run_sql_query, submit_sql_query
+from src.schemas.task import SQLRequest
 from src.utils import pg_ddl_sandbox
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -793,6 +796,71 @@ class TestPgDdlSandboxLive(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(tz_res["columns"], ["TimeZone"])
         self.assertEqual(tz_res["data"], [["UTC"]])
+
+        await self._assert_no_leftover_sandbox_objects()
+
+    async def test_endpoints_live_pg_sandbox_dispatch(self):
+        raw_task = self.tasks["4.3"]
+        task_obj = SimpleNamespace(
+            task_global_id=raw_task["task_global_id"],
+            mission_id=raw_task["mission_id"],
+            task_id=raw_task["task_id"],
+            title=raw_task["title"],
+            tags=["dcl"],
+            correct_query=raw_task["correct_query"],
+            expected_result=raw_task["expected_result"],
+        )
+        user = SimpleNamespace(user_id=999, total_score=0)
+        mock_db = AsyncMock()
+        mock_ach = AsyncMock()
+        mock_ach.evaluate.return_value = []
+        mock_repo = AsyncMock()
+        mock_repo.get_task_info.return_value = task_obj
+        mock_repo.check_and_reward_task.return_value = {"points_earned": 500, "total_score": 500}
+
+        with (
+            patch.object(config.settings, "DDL_SANDBOX_BACKEND", "pg_sandbox"),
+            patch.object(config.settings, "SANDBOX_DATABASE_URL", SANDBOX_URL),
+            patch("src.api.task.TaskRepository", return_value=mock_repo),
+            patch("src.api.task.log_user_event", new_callable=AsyncMock),
+        ):
+            run_res = await run_sql_query(
+                mission_id=4,
+                task_id=3,
+                request=SQLRequest(sql_query=raw_task["correct_query"]),
+                current_user=user,
+                db=mock_db,
+            )
+            self.assertEqual(run_res["columns"], ["Статус операции"])
+            self.assertEqual(run_res["row_count"], 2)
+            self.assertNotIn("симуляция завершена успешно", run_res["data"][0][0])
+
+            ok_res = await submit_sql_query(
+                mission_id=4,
+                task_id=3,
+                request=SQLRequest(sql_query=raw_task["correct_query"]),
+                current_user=user,
+                db=mock_db,
+                achievement_repo=mock_ach,
+            )
+            self.assertTrue(ok_res["is_correct"], ok_res["hint"])
+            self.assertEqual(ok_res["columns"], ["Статус операции"])
+            self.assertEqual(ok_res["data"], [[ok_res["hint"]]])
+
+            bad_sql = (
+                "GRANT USAGE ON SCHEMA podpolye TO scouts; "
+                "GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA podpolye TO scouts"
+            )
+            bad_res = await submit_sql_query(
+                mission_id=4,
+                task_id=3,
+                request=SQLRequest(sql_query=bad_sql),
+                current_user=user,
+                db=mock_db,
+                achievement_repo=mock_ach,
+            )
+            self.assertFalse(bad_res["is_correct"])
+            self.assertIn("safehouses", bad_res["hint"])
 
         await self._assert_no_leftover_sandbox_objects()
 
