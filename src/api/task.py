@@ -30,10 +30,15 @@ from src.utils.dml_checker import (
     strip_dml_metadata,
 )
 from src.utils.pg_error_formatter import format_pg_error
-from src.utils.sql_executor import SQLExecutor, SelectStarNotAllowedError
+from src.utils.sql_executor import (
+    DriverCacheError,
+    SQLExecutor,
+    SelectStarNotAllowedError,
+)
 from src.utils import catalog_model
 import logging
 import re
+from typing import Optional
 
 logger = logging.getLogger("api.task")
 
@@ -63,6 +68,40 @@ def _reveal_expected(task):
                 "row_count": 1,
             }
         elif payload.get("mode") in ("ddl", "plpgsql"):
+            if "columns" in payload and "data" in payload:
+                data = payload.get("data", [])
+                return {
+                    "columns": payload.get("columns", ["Результат"]),
+                    "data": data,
+                    "row_count": len(data),
+                }
+            if payload.get("reveal"):
+                return {
+                    "columns": ["Что проверяется:"],
+                    "data": [[payload.get("reveal", "")]],
+                    "row_count": 1,
+                }
+            test_cases = payload.get("test_cases") or []
+            error_case = next(
+                (c for c in test_cases if isinstance(c, dict) and c.get("expect_error")),
+                None,
+            )
+            if payload.get("expect_error") or error_case is not None:
+                sub = (
+                    error_case.get("expected_error_substring")
+                    if error_case
+                    else payload.get("expected_error_substring")
+                )
+                msg = (
+                    f"Исключение успешно перехвачено: {sub}"
+                    if sub
+                    else "Исключение успешно перехвачено: ..."
+                )
+                return {
+                    "columns": ["Результат"],
+                    "data": [[msg]],
+                    "row_count": 1,
+                }
             return {
                 "columns": payload.get("columns", ["Результат"]),
                 "data": payload.get("data", [["Успешная проверка DDL"]]),
@@ -79,9 +118,9 @@ def _reveal_expected(task):
     description="Возвращает актуальный граф таблиц, колонок и связей из системного каталога PostgreSQL для отображения в ER-диаграмме",
     response_model=DatabaseSchemaResponse,
 )
-async def get_database_schema(refresh: bool = False):
+async def get_database_schema(refresh: bool = False, mission_id: Optional[int] = None):
     try:
-        return await schema_inspector.get_schema(refresh=refresh)
+        return await schema_inspector.get_schema(refresh=refresh, mission_id=mission_id)
     except Exception as e:
         logger.error(f"Error fetching database schema: {e}")
         raise HTTPException(status_code=500, detail="Не удалось получить схему базы данных")
@@ -299,7 +338,7 @@ async def run_sql_query(
         tags = task.tags or []
         is_ddl = (
             mission_id == 3
-            or exp_res.get("mode") in ("model", "ddl")
+            or exp_res.get("mode") in ("model", "ddl", "plpgsql")
             or "ddl" in tags
         )
 
@@ -360,11 +399,16 @@ async def run_sql_query(
                     "row_count": len(executed_tags),
                 }
             elif exp_res.get("mode") in ("ddl", "plpgsql"):
+                test_cases = exp_res.get("test_cases")
                 test_query = exp_res.get("test_query", "")
                 expect_error = exp_res.get("expect_error", False)
-                if test_query:
+                if test_cases or test_query:
                     return await sql_executor.simulate_ddl(
-                        sql_query, test_query, expect_error=expect_error
+                        sql_query,
+                        test_query,
+                        expect_error=expect_error,
+                        test_cases=test_cases,
+                        preview_user_queries=True,
                     )
                 return await sql_executor.execute_sql(
                     sql_query, allow_ddl_simulation=True
@@ -417,21 +461,36 @@ async def submit_sql_query(
                 "row_count": 1,
             }
         elif expected_result.get("mode") in ("ddl", "plpgsql"):
+            test_cases = expected_result.get("test_cases")
             test_query = expected_result.get("test_query", "")
             expect_error = expected_result.get("expect_error", False)
-            user_result = await sql_executor.simulate_ddl(
-                request.sql_query, test_query, expect_error=expect_error
-            )
-            if expect_error:
-                is_correct = user_result.get("error_caught", False)
-                hint = "Триггер успешно заблокировал некорректную операцию" if is_correct else "Операция не была заблокирована триггером"
+            if test_cases:
+                user_result = await sql_executor.simulate_ddl(
+                    request.sql_query,
+                    test_query,
+                    expect_error=expect_error,
+                    test_cases=test_cases,
+                    preview_user_queries=False,
+                )
+                is_correct = bool(user_result.get("all_cases_passed", False))
+                if is_correct and user_result.get("error_caught"):
+                    hint = "Триггер успешно заблокировал некорректную операцию"
+                elif not is_correct:
+                    hint = "Решение не прошло проверку всех тестовых сценариев"
             else:
-                user_data = user_result.get("data", [])
-                expected_data = expected_result.get("data", [])
-                try:
-                    is_correct = sorted(user_data) == sorted(expected_data)
-                except TypeError:
-                    is_correct = user_data == expected_data
+                user_result = await sql_executor.simulate_ddl(
+                    request.sql_query, test_query, expect_error=expect_error
+                )
+                if expect_error:
+                    is_correct = user_result.get("error_caught", False)
+                    hint = "Триггер успешно заблокировал некорректную операцию" if is_correct else "Операция не была заблокирована триггером"
+                else:
+                    user_data = user_result.get("data", [])
+                    expected_data = expected_result.get("data", [])
+                    try:
+                        is_correct = sorted(user_data) == sorted(expected_data)
+                    except TypeError:
+                        is_correct = user_data == expected_data
         else:
             user_result = await sql_executor.execute_sql(request.sql_query)
             check = check_dml_submission(
@@ -512,6 +571,8 @@ async def submit_sql_query(
                             is_correct = False
                             hint = hidden_check.hint
     except SelectStarNotAllowedError:
+        raise
+    except DriverCacheError:
         raise
     except HTTPException as e:
         is_correct = False

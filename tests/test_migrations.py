@@ -290,6 +290,30 @@ class TestMigrations(unittest.TestCase):
                 rf"INSERT INTO public\.map VALUES\({mid},'[^']*','[^']*','53\.\d{{3}} N 30\.\d{{3}} E','civilian'\);",
             )
 
+    def test_qa_mission5_tests_migration(self):
+        mig = MIGRATIONS_DIR / "users_db" / "020_qa_mission5_tests.sql"
+        self.assertTrue(mig.exists(), "users_db migration 020 must exist")
+        content = mig.read_text(encoding="utf-8")
+        self.assertIn("020_qa_mission5_tests.sql", content)
+        for gid in (106, 107, 108, 109, 110):
+            self.assertIn(f"task_global_id = {gid}", content)
+        self.assertIn("BIGINT", content)
+        self.assertIn("id::int", content)
+        self.assertIn("7-я гвардейская миномётная дивизия", content)
+        self.assertIn("62-я армия", content)
+        self.assertIn("армия", content)
+        self.assertIn("COMMIT", content)
+        self.assertIn("ROLLBACK", content)
+        self.assertIn("Аудит поступления снаряжения", content)
+        self.assertNotIn("Аудит поступления техники", content)
+        self.assertIn("equipment_audit", content)
+        self.assertIn("check_trigger_exists", content)
+        self.assertIn("trg_after_equipment_insert", content)
+        self.assertIn("trg_before_soldier_insert", content)
+        self.assertIn("expected_error_substring", content)
+        self.assertIn("Возраст призывника не может быть меньше 16 лет", content)
+        self.assertIn("Исключение успешно перехвачено", content)
+
 
 if __name__ == "__main__":
     unittest.main()

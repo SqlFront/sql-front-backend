@@ -14,6 +14,7 @@ ANCHOR_POSITIONS: Dict[str, Dict[str, int]] = {
     "military_service": {"x": 150, "y": -100},
     "military_unit": {"x": 500, "y": -100},
     "equipment": {"x": 880, "y": 100},
+    "equipment_audit": {"x": 1220, "y": 100},
     "equipment_assignment": {"x": 300, "y": 250},
     "battle": {"x": -500, "y": 600},
     "battle_military_unit": {"x": -80, "y": 350},
@@ -28,6 +29,7 @@ DEFAULT_TABLE_DESCRIPTIONS: Dict[str, str] = {
     "military_service": "служба солдат в подразделениях",
     "military_unit": "военные подразделения",
     "equipment": "военное снаряжение",
+    "equipment_audit": "журнал аудита поступления снаряжения (Миссия 5.4, таблица уже создана)",
     "equipment_assignment": "выдача оборудования солдатам",
     "battle": "бои и сражения",
     "battle_military_unit": "участие подразделений в битвах",
@@ -80,6 +82,11 @@ DEFAULT_COLUMN_DESCRIPTIONS: Dict[str, Dict[str, str]] = {
         "item_name": "название предмета",
         "quantity": "количество",
         "last_replenishment": "дата последнего пополнения",
+    },
+    "equipment_audit": {
+        "id": "уникальный идентификатор (SERIAL PRIMARY KEY)",
+        "item_name": "название снаряжения (VARCHAR NOT NULL)",
+        "added_at": "дата добавления (DATE DEFAULT CURRENT_DATE)",
     },
     "equipment_assignment": {
         "id": "уникальный идентификатор",
@@ -138,16 +145,26 @@ class SchemaInspector:
     def __init__(self, db_url: Optional[str] = None):
         self.db_url = db_url or settings.GAME_DATABASE_URL
         self._engine = None
-        self._cache: Optional[Dict[str, Any]] = None
+        self._cache: Dict[tuple[Optional[int], bool], Dict[str, Any]] = {}
 
     def _get_engine(self):
         if not self._engine:
             self._engine = create_async_engine(self.db_url, pool_pre_ping=True)
         return self._engine
 
-    async def get_schema(self, refresh: bool = False) -> Dict[str, Any]:
-        if self._cache is not None and not refresh:
-            return self._cache
+    async def get_schema(
+        self,
+        refresh: bool = False,
+        include_audit: bool = False,
+        mission_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        show_audit = bool(include_audit or mission_id == 5)
+        cache_key = (mission_id, show_audit)
+        if refresh:
+            self._cache.clear()
+        elif cache_key in self._cache:
+            return self._cache[cache_key]
+        ignored_tables = {"schema_migrations"} if show_audit else IGNORED_TABLES
 
         engine = self._get_engine()
         async with engine.connect() as conn:
@@ -191,7 +208,7 @@ class SchemaInspector:
         tables_dict: Dict[str, Dict[str, Any]] = {}
         for row in col_rows:
             table_name = row.table_name
-            if table_name in IGNORED_TABLES:
+            if table_name in ignored_tables:
                 continue
 
             if table_name not in tables_dict:
@@ -247,7 +264,7 @@ class SchemaInspector:
             tgt_tbl = r.target_table.replace('"', '').replace('public.', '')
             tgt_col = r.target_column
 
-            if src_tbl in IGNORED_TABLES or tgt_tbl in IGNORED_TABLES:
+            if src_tbl in ignored_tables or tgt_tbl in ignored_tables:
                 continue
             if src_tbl not in tables_dict or tgt_tbl not in tables_dict:
                 continue
@@ -265,7 +282,7 @@ class SchemaInspector:
             "nodes": nodes,
             "edges": edges,
         }
-        self._cache = result
+        self._cache[cache_key] = result
         return result
 
 

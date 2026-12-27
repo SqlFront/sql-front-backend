@@ -89,6 +89,41 @@ class TestSchemaIntrospection(unittest.IsolatedAsyncioTestCase):
 
         self.assertIs(schema1, schema2, "Repeated call without refresh must return cached object")
 
+    async def test_equipment_audit_gated_by_mission_id_and_include_audit(self):
+        try:
+            default_schema = await self.inspector.get_schema(refresh=True)
+        except Exception as e:
+            self.skipTest(f"game_db at {self.dsn} is not reachable ({e})")
+
+        m0_schema = await self.inspector.get_schema(mission_id=0)
+        m2_schema = await self.inspector.get_schema(mission_id=2)
+        m5_schema = await self.inspector.get_schema(mission_id=5)
+        audit_schema = await self.inspector.get_schema(include_audit=True)
+
+        self.assertNotIn("equipment_audit", {n["id"] for n in default_schema["nodes"]})
+        self.assertNotIn("equipment_audit", {n["id"] for n in m0_schema["nodes"]})
+        self.assertNotIn("equipment_audit", {n["id"] for n in m2_schema["nodes"]})
+
+        m5_nodes = {n["id"]: n for n in m5_schema["nodes"]}
+        self.assertIn("equipment_audit", m5_nodes)
+        self.assertIn("equipment_audit", {n["id"] for n in audit_schema["nodes"]})
+
+        ea_node = m5_nodes["equipment_audit"]
+        self.assertIn("журнал аудита", ea_node["data"]["description"])
+        col_names = [c["title"] for c in ea_node["data"]["columns"]]
+        self.assertEqual(col_names, ["id", "item_name", "added_at"])
+        self.assertEqual(ea_node["position"], ANCHOR_POSITIONS["equipment_audit"])
+        self.assertNotEqual(ea_node["position"], ANCHOR_POSITIONS["equipment"])
+
+        # Re-checking default cache must not leak equipment_audit after mission_id=5 call
+        default_again = await self.inspector.get_schema()
+        self.assertNotIn("equipment_audit", {n["id"] for n in default_again["nodes"]})
+
+        # refresh=True must clear all cached mission entries so no stale schemas linger
+        refreshed = await self.inspector.get_schema(refresh=True)
+        self.assertEqual(len(self.inspector._cache), 1)
+        self.assertIs(refreshed, await self.inspector.get_schema(refresh=False))
+
 
 if __name__ == "__main__":
     unittest.main()

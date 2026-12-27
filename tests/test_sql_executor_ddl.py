@@ -54,6 +54,89 @@ class TestSQLExecutorDDLValidation(unittest.TestCase):
         self.assertEqual(revealed["columns"], ["age"])
         self.assertEqual(revealed["data"], [[18]])
 
+    def test_reveal_expected_ddl_expect_error_no_placeholder(self):
+        from src.api.task import _reveal_expected
+        from types import SimpleNamespace
+        task = SimpleNamespace(expected_result={
+            "mode": "ddl",
+            "expect_error": True,
+            "test_query": "INSERT INTO soldier VALUES (1);"
+        })
+        revealed = _reveal_expected(task)
+        self.assertEqual(revealed["columns"], ["Результат"])
+        self.assertIn("Исключение успешно перехвачено", revealed["data"][0][0])
+
+    def test_validate_debug_statement_blocks_forbidden_targets(self):
+        for stmt in (
+            "SELECT * FROM pg_shadow",
+            "SELECT * FROM users",
+            "SELECT version()",
+            "DROP DATABASE game_db",
+            "CALL dblink('host=x', 'SELECT 1')",
+            "INSERT INTO users (id) VALUES (1)",
+        ):
+            with self.assertRaises(HTTPException, msg=stmt):
+                self.executor._validate_debug_statement(stmt)
+
+        # Allowed game debug statements
+        for ok_stmt in (
+            "SELECT * FROM soldier WHERE id = 1",
+            "SELECT * FROM equipment_audit",
+            "CALL transfer_soldier(1, 2)",
+            "INSERT INTO equipment (id, unit_id, equipment_type, item_name, quantity, last_replenishment) VALUES (9999, 1, 't', 'x', 1, CURRENT_DATE)",
+        ):
+            self.executor._validate_debug_statement(ok_stmt)
+
+    def test_set_config_blocked_across_dql_debug_and_ddl(self):
+        # DQL
+        with self.assertRaises(HTTPException) as ctx1:
+            self.executor._validate_sql("SELECT set_config('statement_timeout', '0', false)")
+        self.assertEqual(ctx1.exception.status_code, 400)
+
+        # Debug CALL
+        with self.assertRaises(HTTPException) as ctx2:
+            self.executor._validate_debug_statement(
+                "CALL p(set_config('statement_timeout', '0', true))"
+            )
+        self.assertEqual(ctx2.exception.status_code, 400)
+
+        # Dollar-quoted PL/pgSQL DDL body
+        ddl = (
+            "CREATE OR REPLACE FUNCTION f() RETURNS VOID AS $$ "
+            "BEGIN PERFORM set_config('statement_timeout', '0', true); END; "
+            "$$ LANGUAGE plpgsql;"
+        )
+        with self.assertRaises(HTTPException) as ctx3:
+            self.executor._validate_sql(ddl, allow_ddl=True)
+        self.assertEqual(ctx3.exception.status_code, 400)
+
+    def test_call_blocks_quoted_schema_forbidden_tables(self):
+        for stmt in (
+            'CALL p((SELECT 1 FROM "public"."users"))',
+            'CALL p((SELECT 1 FROM "public"."user_events"))',
+        ):
+            with self.assertRaises(HTTPException, msg=stmt) as ctx:
+                self.executor._validate_debug_statement(stmt)
+            self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_is_plpgsql_raise_exception_does_not_match_function_named_raise(self):
+        import asyncpg
+
+        class _FakePgError(asyncpg.exceptions.PostgresError):
+            def __init__(self):
+                self.message = "Возраст призывника не может быть меньше 16 лет"
+                self.context = "PL/pgSQL function raise_bad_check() line 3 at assignment"
+                self.sqlstate = "23514"
+
+            def as_dict(self):
+                return {"server_source_function": "ExecEval"}
+
+        fake = _FakePgError()
+        is_raise, _ = self.executor._is_plpgsql_raise_exception(
+            fake, expected_substring="Возраст призывника не может быть меньше 16 лет"
+        )
+        self.assertFalse(is_raise)
+
 
 
 

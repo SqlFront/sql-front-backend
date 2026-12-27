@@ -59,10 +59,18 @@ class TaskSolvedCreate(BaseModel):
     task_global_id: int
 
 
+class SQLQueryOutput(BaseModel):
+    columns: List[str]
+    data: List[List[Any]]
+    row_count: int
+
+
 class SQLResponse(BaseModel):
     columns: List[str]
     data: List[List[Any]]
     row_count: int
+    user_output: Optional[SQLQueryOutput] = None
+    test_output: Optional[SQLQueryOutput] = None
 
 
 class SQLRequest(BaseModel):
