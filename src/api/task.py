@@ -24,6 +24,11 @@ from src.schemas.task import (
 from src.utils.schema_inspector import schema_inspector
 from src.utils.analytics import log_user_event
 from src.utils.auth import get_current_user
+from src.utils.dml_checker import (
+    check_dml_result,
+    check_dml_submission,
+    strip_dml_metadata,
+)
 from src.utils.pg_error_formatter import format_pg_error
 from src.utils.sql_executor import SQLExecutor, SelectStarNotAllowedError
 from src.utils import catalog_model
@@ -48,7 +53,7 @@ async def _evaluate_achievements(
 
 
 def _reveal_expected(task):
-    """Скрывает реальный ожидаемый результат для модельных задач."""
+    """Скрывает реальный ожидаемый результат для модельных задач и внутренние метаданные DML."""
     payload = task.expected_result
     if isinstance(payload, dict):
         if payload.get("mode") == "model":
@@ -63,6 +68,7 @@ def _reveal_expected(task):
                 "data": payload.get("data", [["Успешная проверка DDL"]]),
                 "row_count": len(payload.get("data", [1])),
             }
+        return strip_dml_metadata(payload)
     return payload
 
 
@@ -428,12 +434,83 @@ async def submit_sql_query(
                     is_correct = user_data == expected_data
         else:
             user_result = await sql_executor.execute_sql(request.sql_query)
-            user_data = user_result.get("data", [])
-            expected_data = expected_result.get("data", [])
-            try:
-                is_correct = sorted(user_data) == sorted(expected_data)
-            except TypeError:
-                is_correct = user_data == expected_data
+            check = check_dml_submission(
+                sql_query=request.sql_query,
+                user_result=user_result,
+                expected_result=expected_result,
+            )
+            is_correct = check.is_correct
+            hint = check.hint
+            correct_query = getattr(task, "correct_query", None)
+            if (
+                is_correct
+                and isinstance(correct_query, str)
+                and correct_query.strip()
+                and await sql_executor.has_schema("game_hidden")
+            ):
+                try:
+                    hidden_expected = await sql_executor.execute_reference_sql(
+                        correct_query, schema="game_hidden"
+                    )
+                except Exception:
+                    logger.exception(
+                        "Reference query execution failed on game_hidden for task %s.%s",
+                        mission_id,
+                        task_id,
+                    )
+                    hidden_expected = None
+
+                if hidden_expected is not None:
+                    hidden_check_spec = {
+                        key: value
+                        for key, value in expected_result.items()
+                        if key not in ("columns", "data", "row_count", "tie_group_sizes")
+                    }
+                    hidden_check_spec.update(
+                        {
+                            "columns": hidden_expected.get("columns", []),
+                            "data": hidden_expected.get("data", []),
+                            "row_count": hidden_expected.get("row_count", 0),
+                        }
+                    )
+                    try:
+                        hidden_user = await sql_executor.execute_sql(
+                            request.sql_query, schema="game_hidden"
+                        )
+                    except SelectStarNotAllowedError:
+                        raise
+                    except HTTPException as hidden_exc:
+                        logger.warning(
+                            "User query failed on game_hidden for task %s.%s: %s",
+                            mission_id,
+                            task_id,
+                            hidden_exc.detail,
+                        )
+                        is_correct = False
+                        hint = (
+                            "Запрос не прошёл проверку на скрытом наборе данных "
+                            "(проверьте граничные случаи, NULL и деление на ноль)"
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Unexpected error executing user query on game_hidden for task %s.%s",
+                            mission_id,
+                            task_id,
+                        )
+                        is_correct = False
+                        hint = (
+                            "Запрос не прошёл проверку на скрытом наборе данных "
+                            "(проверьте граничные случаи, NULL и деление на ноль)"
+                        )
+                    else:
+                        hidden_check = check_dml_result(
+                            user_result=hidden_user,
+                            expected_result=hidden_check_spec,
+                            hide_expected_values=True,
+                        )
+                        if not hidden_check.is_correct:
+                            is_correct = False
+                            hint = hidden_check.hint
     except SelectStarNotAllowedError:
         raise
     except HTTPException as e:

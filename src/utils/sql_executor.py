@@ -1,5 +1,3 @@
-from datetime import date, datetime
-from decimal import Decimal
 import re
 
 import asyncpg
@@ -12,6 +10,7 @@ import sqlglot
 import sqlglot.expressions as exp
 
 from config import settings
+from src.utils.dml_checker import serialize_sql_value
 from src.utils.pg_error_formatter import extract_pg_message, format_pg_error
 
 
@@ -30,6 +29,7 @@ class SelectStarNotAllowedError(HTTPException):
 
 
 class SQLExecutor:
+    ALLOWED_SCHEMAS = frozenset({"public", "game_hidden"})
     FORBIDDEN_TABLES = frozenset(
         {"user", "users", "password_hashes", "user_refresh_tokens", "user_events"}
     )
@@ -54,6 +54,13 @@ class SQLExecutor:
     def __init__(self, db_url: str = settings.GAME_DATABASE_URL):
         self.engine = create_async_engine(db_url, isolation_level="AUTOCOMMIT")
         self.transaction_engine = create_async_engine(db_url) # For simulating updates
+        self._schema_cache: dict[str, bool] = {}
+
+    @classmethod
+    def _validate_schema_name(cls, schema: str) -> str:
+        if schema not in cls.ALLOWED_SCHEMAS:
+            raise ValueError(f"Недопустимая схема базы данных: {schema!r}")
+        return schema
 
     @staticmethod
     def _clean_query(query: str) -> str:
@@ -124,7 +131,10 @@ class SQLExecutor:
         sql_query: str,
         allow_star: bool = False,
         allow_ddl_simulation: bool = False,
+        schema: str | None = None,
     ) -> dict:
+        if schema is not None:
+            schema = self._validate_schema_name(schema)
         sql_query = self._clean_query(sql_query)
         self._validate_sql(
             sql_query, allow_star=allow_star, allow_ddl=allow_ddl_simulation
@@ -168,22 +178,18 @@ class SQLExecutor:
                     detail=format_pg_error(e),
                 )
         try:
-            async with self.engine.connect() as conn:
-                await conn.execute(text("SET statement_timeout TO 5000"))
+            async with self.transaction_engine.begin() as conn:
+                await conn.execute(text("SET TRANSACTION READ ONLY"))
+                await conn.execute(text("SET LOCAL statement_timeout TO 5000"))
+                if schema is not None:
+                    await conn.execute(text(f"SET LOCAL search_path TO {schema}"))
                 result = await conn.execute(text(sql_query))
                 if result.returns_rows:
                     columns = list(result.keys())
-                    data = []
-                    for row in result.fetchall():
-                        processed_row = []
-                        for value in row:
-                            if isinstance(value, (date, datetime)):
-                                processed_row.append(value.isoformat())
-                            elif isinstance(value, Decimal):
-                                processed_row.append(float(value))
-                            else:
-                                processed_row.append(value)
-                        data.append(processed_row)
+                    data = [
+                        [serialize_sql_value(value) for value in row]
+                        for row in result.fetchall()
+                    ]
                     return {"columns": columns, "data": data, "row_count": len(data)}
                 return {"columns": [], "data": [], "row_count": result.rowcount}
         except QueryCanceledError as e:
@@ -200,6 +206,48 @@ class SQLExecutor:
             raise HTTPException(
                 status_code=400, detail=format_pg_error(e)
             )
+
+    async def execute_reference_sql(self, sql_query: str, schema: str) -> dict:
+        """Выполнить доверенный эталонный запрос в READ ONLY транзакции с изолированным search_path."""
+        schema = self._validate_schema_name(schema)
+        sql_query = self._clean_query(sql_query)
+        if not sql_query:
+            raise ValueError("Пустой эталонный SQL-запрос")
+        async with self.transaction_engine.begin() as conn:
+            await conn.execute(text("SET TRANSACTION READ ONLY"))
+            await conn.execute(text("SET LOCAL statement_timeout TO 5000"))
+            await conn.execute(text(f"SET LOCAL search_path TO {schema}"))
+            result = await conn.execute(text(sql_query))
+            if result.returns_rows:
+                columns = list(result.keys())
+                data = [
+                    [serialize_sql_value(value) for value in row]
+                    for row in result.fetchall()
+                ]
+                return {"columns": columns, "data": data, "row_count": len(data)}
+            return {"columns": [], "data": [], "row_count": result.rowcount}
+
+    async def has_schema(self, schema_name: str) -> bool:
+        """Проверить наличие схемы в pg_namespace с кешированием результата на инстансе."""
+        cache = getattr(self, "_schema_cache", None)
+        if cache is None:
+            cache = {}
+            self._schema_cache = cache
+        if schema_name in cache:
+            return cache[schema_name]
+        try:
+            async with self.transaction_engine.begin() as conn:
+                await conn.execute(text("SET TRANSACTION READ ONLY"))
+                await conn.execute(text("SET LOCAL statement_timeout TO 5000"))
+                result = await conn.execute(
+                    text("SELECT 1 FROM pg_namespace WHERE nspname = :schema_name"),
+                    {"schema_name": schema_name},
+                )
+                exists = result.scalar() is not None
+        except Exception:
+            return False
+        cache[schema_name] = exists
+        return exists
 
     async def simulate_update(
         self, sql_query: str, allowed_tables: list[str] = None
@@ -303,17 +351,10 @@ class SQLExecutor:
 
                 if last_result and last_result.returns_rows:
                     columns = list(last_result.keys())
-                    data = []
-                    for row in last_result.fetchall():
-                        processed_row = []
-                        for value in row:
-                            if isinstance(value, (date, datetime)):
-                                processed_row.append(value.isoformat())
-                            elif isinstance(value, Decimal):
-                                processed_row.append(float(value))
-                            else:
-                                processed_row.append(value)
-                        data.append(processed_row)
+                    data = [
+                        [serialize_sql_value(value) for value in row]
+                        for row in last_result.fetchall()
+                    ]
                     res = {"columns": columns, "data": data, "row_count": len(data)}
                 elif last_result:
                     res = {"columns": [], "data": [], "row_count": last_result.rowcount}
@@ -401,9 +442,10 @@ class SQLExecutor:
             table_name = (table.name or "").lower()
             schema_name = (table.db or "").lower()
             if (
-                schema_name in ("pg_catalog", "information_schema")
+                schema_name in ("pg_catalog", "information_schema", "game_hidden")
                 or table_name.startswith("pg_")
                 or table_name.startswith("information_schema")
+                or table_name == "game_hidden"
                 or table_name in cls.FORBIDDEN_TABLES
             ):
                 raise HTTPException(status_code=400, detail=cls.FORBIDDEN_TABLE_ERROR)
@@ -458,6 +500,7 @@ class SQLExecutor:
             r"\binformation_schema\b",
             r"\bpassword_hashes\b",
             r"\buser_refresh_tokens\b",
+            r"\bgame_hidden\b",
         ]
         for pat in forbidden_patterns:
             if re.search(pat, clean_query, re.IGNORECASE):

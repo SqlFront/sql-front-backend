@@ -1,3 +1,5 @@
+from datetime import date
+from decimal import Decimal
 import unittest
 from unittest.mock import AsyncMock, MagicMock
 
@@ -5,6 +7,7 @@ import asyncpg
 from fastapi import HTTPException
 from sqlalchemy.exc import StatementError
 
+from src.utils import dml_checker
 from src.utils.sql_executor import SQLExecutor, SelectStarNotAllowedError
 
 
@@ -218,6 +221,29 @@ class TestSQLExecutorSecurity(unittest.TestCase):
     def test_count_star_allowed_when_star_disallowed(self):
         self.executor._validate_sql("SELECT COUNT(*) FROM soldier", allow_star=False)
 
+    def test_game_hidden_references_blocked(self):
+        cases = [
+            ("SELECT id FROM game_hidden.soldier", False),
+            ('SELECT id FROM "game_hidden"."soldier"', False),
+            ("SELECT id FROM soldier JOIN game_hidden.military_unit u ON true", False),
+            (
+                "CREATE OR REPLACE FUNCTION leak() RETURNS int AS $$ "
+                "BEGIN RETURN (SELECT id FROM game_hidden.soldier LIMIT 1); END; $$ LANGUAGE plpgsql;",
+                True,
+            ),
+        ]
+        for query, allow_ddl in cases:
+            with self.subTest(query=query, allow_ddl=allow_ddl):
+                with self.assertRaises(HTTPException) as ctx:
+                    self.executor._validate_sql(query, allow_ddl=allow_ddl, allow_star=True)
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.assertNotIn("game_hidden", ctx.exception.detail.lower())
+
+    def test_serialize_sql_value_reexported(self):
+        from src.utils.sql_executor import serialize_sql_value
+
+        self.assertIs(serialize_sql_value, dml_checker.serialize_sql_value)
+
 
 class _FakeAsyncpgError(Exception):
     def __init__(self, message: str, sqlstate: str | None = None):
@@ -258,11 +284,11 @@ class TestSQLExecutorErrorSanitization(unittest.IsolatedAsyncioTestCase):
         stmt_err = StatementError("err", "SELECT * FROM decision", {}, orig)
 
         conn = AsyncMock()
-        conn.execute = AsyncMock(side_effect=[None, stmt_err])
+        conn.execute = AsyncMock(side_effect=[None, None, stmt_err])
 
         executor = SQLExecutor.__new__(SQLExecutor)
-        executor.engine = MagicMock()
-        executor.engine.connect.return_value = _AsyncContextManager(conn)
+        executor.transaction_engine = MagicMock()
+        executor.transaction_engine.begin.return_value = _AsyncContextManager(conn)
 
         with self.assertRaises(HTTPException) as ctx:
             await executor.execute_sql("SELECT * FROM decision", allow_star=True)
@@ -271,6 +297,108 @@ class TestSQLExecutorErrorSanitization(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.detail, "Недостаточно прав для выполнения операции")
         self.assertNotIn("asyncpg", ctx.exception.detail.lower())
         self.assertNotIn("<class", ctx.exception.detail.lower())
+        executed_sql = [str(call.args[0]) for call in conn.execute.await_args_list]
+        self.assertEqual(executed_sql[0], "SET TRANSACTION READ ONLY")
+        self.assertEqual(executed_sql[1], "SET LOCAL statement_timeout TO 5000")
+
+    async def test_execute_sql_uses_readonly_transaction_and_search_path(self):
+        fake_result = MagicMock()
+        fake_result.returns_rows = True
+        fake_result.keys.return_value = ["d", "eff"]
+        fake_result.fetchall.return_value = [(date(1941, 6, 22), Decimal("85.5"))]
+
+        conn = AsyncMock()
+        conn.execute = AsyncMock(side_effect=[None, None, None, fake_result])
+
+        executor = SQLExecutor.__new__(SQLExecutor)
+        executor.transaction_engine = MagicMock()
+        executor.transaction_engine.begin.return_value = _AsyncContextManager(conn)
+
+        res = await executor.execute_sql("SELECT d, eff FROM soldier", schema="game_hidden")
+        self.assertEqual(
+            res,
+            {"columns": ["d", "eff"], "data": [["1941-06-22", 85.5]], "row_count": 1},
+        )
+        executed_sql = [str(call.args[0]) for call in conn.execute.await_args_list]
+        self.assertEqual(
+            executed_sql[:3],
+            [
+                "SET TRANSACTION READ ONLY",
+                "SET LOCAL statement_timeout TO 5000",
+                "SET LOCAL search_path TO game_hidden",
+            ],
+        )
+
+    async def test_execute_sql_rejects_disallowed_schema(self):
+        executor = SQLExecutor.__new__(SQLExecutor)
+        for bad_schema in ("pg_catalog", "information_schema", "public; DROP TABLE soldier"):
+            with self.subTest(schema=bad_schema):
+                with self.assertRaises(ValueError):
+                    await executor.execute_sql("SELECT id FROM soldier", schema=bad_schema)
+
+    async def test_execute_reference_sql_readonly_and_allows_star(self):
+        fake_result = MagicMock()
+        fake_result.returns_rows = True
+        fake_result.keys.return_value = ["id", "eff"]
+        fake_result.fetchall.return_value = [(1, Decimal("90.0"))]
+
+        conn = AsyncMock()
+        conn.execute = AsyncMock(side_effect=[None, None, None, fake_result])
+
+        executor = SQLExecutor.__new__(SQLExecutor)
+        executor.transaction_engine = MagicMock()
+        executor.transaction_engine.begin.return_value = _AsyncContextManager(conn)
+
+        res = await executor.execute_reference_sql(
+            "WITH t AS (SELECT id, eff FROM soldier) SELECT * FROM t",
+            schema="game_hidden",
+        )
+        self.assertEqual(
+            res,
+            {"columns": ["id", "eff"], "data": [[1, 90.0]], "row_count": 1},
+        )
+        executed_sql = [str(call.args[0]) for call in conn.execute.await_args_list]
+        self.assertEqual(
+            executed_sql[:3],
+            [
+                "SET TRANSACTION READ ONLY",
+                "SET LOCAL statement_timeout TO 5000",
+                "SET LOCAL search_path TO game_hidden",
+            ],
+        )
+        with self.assertRaises(ValueError):
+            await executor.execute_reference_sql("SELECT 1", schema="evil_schema")
+
+    async def test_has_schema_caches_and_handles_errors_gracefully(self):
+        conn_missing = AsyncMock()
+        res_missing = MagicMock()
+        res_missing.scalar.return_value = None
+        conn_missing.execute = AsyncMock(side_effect=[None, None, res_missing])
+
+        executor = SQLExecutor.__new__(SQLExecutor)
+        executor.transaction_engine = MagicMock()
+        executor.transaction_engine.begin.return_value = _AsyncContextManager(conn_missing)
+
+        self.assertFalse(await executor.has_schema("game_hidden"))
+        self.assertFalse(await executor.has_schema("game_hidden"))
+        self.assertEqual(executor.transaction_engine.begin.call_count, 1)
+
+        # DB failure returns False without poisoning cache
+        executor._schema_cache.clear()
+        executor.transaction_engine.begin.side_effect = RuntimeError("db down")
+        self.assertFalse(await executor.has_schema("game_hidden"))
+        self.assertNotIn("game_hidden", executor._schema_cache)
+
+        # Positive result is cached
+        executor.transaction_engine.begin.side_effect = None
+        conn_ok = AsyncMock()
+        res_ok = MagicMock()
+        res_ok.scalar.return_value = 1
+        conn_ok.execute = AsyncMock(side_effect=[None, None, res_ok])
+        executor.transaction_engine.begin.return_value = _AsyncContextManager(conn_ok)
+        self.assertTrue(await executor.has_schema("game_hidden"))
+        self.assertTrue(await executor.has_schema("game_hidden"))
+        self.assertEqual(executor.transaction_engine.begin.call_count, 3)
 
     async def test_simulate_ddl_preserves_prefix_and_cleans_raise_error(self):
         # Phase 1 error preserves "Ошибка выполнения DDL:" and cleans stack
