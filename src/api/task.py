@@ -306,24 +306,52 @@ async def run_sql_query(
                     )
 
             if exp_res.get("mode") == "model":
-                model = catalog_model.Model(exp_res.get("database", "quest_sandbox"))
+                model = catalog_model.Model(
+                    exp_res.get("database", "quest_sandbox"),
+                    allow_dml_inspection=True,
+                )
                 try:
                     for stmt in exp_res.get("setup", []):
                         model.execute(stmt)
-                    model.execute(sql_query)
+                    stmts = catalog_model.split_statements(sql_query)
+                    if not stmts:
+                        raise HTTPException(status_code=400, detail="Пустой запрос")
+                    executed_tags = []
+                    last_select_result = None
+                    last_was_select = False
+                    for stmt in stmts:
+                        model.last_select_result = None
+                        model.last_tag = ""
+                        model.execute_one(stmt)
+                        last_was_select = model.last_select_result is not None
+                        if last_was_select:
+                            last_select_result = model.last_select_result
+                        executed_tags.append(
+                            model.last_tag or SQLExecutor._extract_operation_type(stmt)
+                        )
                 except catalog_model.ModelError as exc:
                     raise HTTPException(
                         status_code=400, detail=f"Ошибка выполнения: {str(exc)}"
                     )
-                op_type = SQLExecutor._extract_operation_type(sql_query)
+                if last_was_select and last_select_result is not None:
+                    return last_select_result
+                if len(executed_tags) == 1:
+                    return {
+                        "columns": ["Статус операции"],
+                        "data": [
+                            [
+                                f"Команда успешно выполнена: {executed_tags[0]} (симуляция завершена успешно)"
+                            ]
+                        ],
+                        "row_count": 1,
+                    }
                 return {
                     "columns": ["Статус операции"],
                     "data": [
-                        [
-                            f"Команда успешно выполнена: {op_type} (симуляция завершена успешно)"
-                        ]
+                        [f"Команда {idx} выполнена: {tag} (симуляция завершена успешно)"]
+                        for idx, tag in enumerate(executed_tags, 1)
                     ],
-                    "row_count": 1,
+                    "row_count": len(executed_tags),
                 }
             elif exp_res.get("mode") in ("ddl", "plpgsql"):
                 test_query = exp_res.get("test_query", "")

@@ -191,6 +191,19 @@ class TestMigrations(unittest.TestCase):
         self.assertIn("WHERE is_test_account = FALSE", content)
         self.assertIn("SET is_test_account = TRUE", content)
 
+    def test_qa_missions_3_4_checks_migration(self):
+        mig = MIGRATIONS_DIR / "users_db" / "019_qa_missions_3_4_checks.sql"
+        self.assertTrue(mig.exists(), "users_db migration 019 must exist")
+        content = mig.read_text(encoding="utf-8")
+        self.assertIn("019_qa_missions_3_4_checks.sql", content)
+        self.assertIn("task_global_id = 98", content)
+        self.assertIn("house_cmd", content)
+        self.assertIn("GRANT ALL PRIVILEGES ON podpolye.safehouses TO spies", content)
+        self.assertIn("GRANT ALL PRIVILEGES ON podpolye.safehouses TO PUBLIC", content)
+        self.assertIn("podpolye.sectors(sector)", content)
+        self.assertIn("GRANT USAGE ON SCHEMA podpolye TO commanders WITH GRANT OPTION", content)
+        self.assertIn("FORCE ROW LEVEL SECURITY", content)
+
 
 if __name__ == "__main__":
     unittest.main()

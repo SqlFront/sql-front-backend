@@ -76,20 +76,27 @@ class SQLExecutor:
             return "DDL"
         clean = sql.strip().lstrip(";").strip()
         patterns = [
+            (r"^\s*ALTER\s+DEFAULT\s+PRIVILEGES\b", "ALTER DEFAULT PRIVILEGES"),
+            (r"^\s*CREATE\s+POLICY\b", "CREATE POLICY"),
+            (r"^\s*ALTER\s+POLICY\b", "ALTER POLICY"),
+            (r"^\s*DROP\s+POLICY\b", "DROP POLICY"),
+            (r"^\s*CREATE\s+(?:USER|GROUP)\b", "CREATE ROLE"),
+            (r"^\s*ALTER\s+(?:USER|GROUP)\b", "ALTER ROLE"),
+            (r"^\s*DROP\s+(?:USER|GROUP)\b", "DROP ROLE"),
             (
                 r"^\s*CREATE\s+OR\s+REPLACE\s+(TABLE|VIEW|INDEX|SCHEMA|ROLE|USER|TYPE|SEQUENCE|FUNCTION|PROCEDURE|TRIGGER)\b",
                 r"CREATE OR REPLACE \1",
             ),
             (
-                r"^\s*CREATE\s+(?:UNIQUE\s+)?(TABLE|VIEW|INDEX|SCHEMA|ROLE|USER|TYPE|SEQUENCE|FUNCTION|PROCEDURE|TRIGGER|DATABASE)\b",
+                r"^\s*CREATE\s+(?:UNIQUE\s+)?(TABLE|VIEW|INDEX|SCHEMA|ROLE|TYPE|SEQUENCE|FUNCTION|PROCEDURE|TRIGGER|DATABASE)\b",
                 r"CREATE \1",
             ),
             (
-                r"^\s*ALTER\s+(TABLE|DATABASE|SCHEMA|ROLE|USER|SEQUENCE|SYSTEM)\b",
+                r"^\s*ALTER\s+(TABLE|DATABASE|SCHEMA|ROLE|SEQUENCE|SYSTEM)\b",
                 r"ALTER \1",
             ),
             (
-                r"^\s*DROP\s+(TABLE|VIEW|INDEX|SCHEMA|ROLE|USER|SEQUENCE|DATABASE|TRIGGER|FUNCTION|PROCEDURE)\b",
+                r"^\s*DROP\s+(TABLE|VIEW|INDEX|SCHEMA|ROLE|SEQUENCE|DATABASE|TRIGGER|FUNCTION|PROCEDURE)\b",
                 r"DROP \1",
             ),
             (r"^\s*GRANT\b", "GRANT"),
