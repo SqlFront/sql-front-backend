@@ -13,18 +13,32 @@ on:
           - users_db
           - game_db
           - quest_db
-      upload_artifact:
-        description: 'Encrypt with secrets.BACKUP_PASSPHRASE and upload to GitHub Artifacts'
+      delivery_method:
+        description: 'How to deliver the AES-256 encrypted archive (log_base64 bypasses Azure timeouts)'
         required: false
-        default: true
-        type: boolean
+        default: 'log_base64'
+        type: choice
+        options:
+          - log_base64
+          - telegram
+          - local_only
+          - github_artifact
+      archive_contents:
+        description: 'Files packed into download archive (server disk always keeps both .dump and .sql.gz)'
+        required: false
+        default: 'sql_gz'
+        type: choice
+        options:
+          - sql_gz
+          - custom_dump
+          - both
       keep_local_backups:
         description: 'Number of latest backup snapshots to keep on server (/home/admin/sqlfront/db-backups)'
         required: false
         default: '10'
         type: string
       retention_days:
-        description: 'GitHub Artifact retention (days)'
+        description: 'GitHub Artifact retention (days, only for github_artifact)'
         required: false
         default: '7'
         type: choice
@@ -43,14 +57,18 @@ jobs:
         id: dump
         env:
           TARGET_DATABASES: ${{ inputs.databases || 'all' }}
-          UPLOAD_ARTIFACT: ${{ inputs.upload_artifact }}
+          DELIVERY_METHOD: ${{ inputs.delivery_method || 'log_base64' }}
+          ARCHIVE_CONTENTS: ${{ inputs.archive_contents || 'sql_gz' }}
           KEEP_LOCAL_BACKUPS: ${{ inputs.keep_local_backups || '10' }}
           BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           set -euo pipefail
           umask 077
 
-          UPLOAD_FLAG="${UPLOAD_ARTIFACT:-true}"
+          DELIVERY="${DELIVERY_METHOD:-log_base64}"
+          PACK_MODE="${ARCHIVE_CONTENTS:-sql_gz}"
           BACKEND_DIR="/home/admin/sqlfront/sql-backend"
           LOCAL_ROOT="/home/admin/sqlfront/db-backups"
           TIMESTAMP="$(date -u +%Y-%m-%d_%H-%M-%S_UTC)"
@@ -62,17 +80,17 @@ jobs:
           }
           trap cleanup EXIT
 
-          if [ "${UPLOAD_FLAG}" = "true" ] && [ -z "${BACKUP_PASSPHRASE:-}" ]; then
+          if [ "$DELIVERY" != "local_only" ] && [ -z "${BACKUP_PASSPHRASE:-}" ]; then
             {
               echo "## ❌ Missing \`BACKUP_PASSPHRASE\` Secret"
               echo ""
-              echo "Refusing to upload an unencrypted database dump to GitHub Actions Artifacts (contains \`users_db\` student data, password hashes, and refresh tokens)."
+              echo "Refusing to export an unencrypted database dump (contains \`users_db\` student data, password hashes, and refresh tokens)."
               echo ""
               echo "### How to fix:"
-              echo "1. Add repository secret **\`BACKUP_PASSPHRASE\`** in **Settings → Secrets and variables → Actions** (use a strong passphrase, e.g. 24+ chars)."
-              echo "2. Re-run **Backup Databases** (or set \`upload_artifact = false\` if you only want a local backup on the server disk under \`${LOCAL_ROOT}\`)."
+              echo "1. Add repository secret **\`BACKUP_PASSPHRASE\`** in **Settings → Secrets and variables → Actions**."
+              echo "2. Re-run **Backup Databases** (or select \`delivery_method = local_only\` if you only want a snapshot on the server disk under \`${LOCAL_ROOT}\`)."
             } >> "$GITHUB_STEP_SUMMARY"
-            echo "ERROR: secrets.BACKUP_PASSPHRASE must be configured when upload_artifact=true." >&2
+            echo "ERROR: secrets.BACKUP_PASSPHRASE must be configured unless delivery_method=local_only." >&2
             exit 1
           fi
 
@@ -118,9 +136,10 @@ jobs:
             echo "## 🗄️ SQL-Front Database Backup (\`${TIMESTAMP}\`)"
             echo ""
             echo "- **Server commit:** \`${SERVER_SHA}\`"
-            echo "- **Server local path:** \`${BACKUP_DIR}\`"
+            echo "- **Server local path:** \`${BACKUP_DIR}\` _(always stores both \`.dump\` and \`.sql.gz\`)_"
+            echo "- **Delivery method:** \`${DELIVERY}\` (\`${PACK_MODE}\`)"
             echo ""
-            echo "| Database | Custom Dump (\`.dump\`) | Plain SQL (\`.sql.gz\`) | Public Tables | Total Rows (approx/exact) |"
+            echo "| Database | Custom Dump (\`.dump\`) | Plain SQL (\`.sql.gz\`) | Public Tables | Total Rows (approx) |"
             echo "|---|---:|---:|---:|---:|"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -141,7 +160,6 @@ jobs:
             SQL_GZ_FILE="${BACKUP_DIR}/${db}.sql.gz"
 
             docker compose exec -T postgres pg_dump -U "$PG_USER" -d "$db" -Fc --no-owner --no-acl > "$CUSTOM_FILE"
-            # Verify custom archive TOC is readable
             docker compose exec -T postgres pg_restore -l < "$CUSTOM_FILE" >/dev/null
 
             docker compose exec -T postgres pg_dump -U "$PG_USER" -d "$db" --clean --if-exists --no-owner --no-acl | gzip -9 > "$SQL_GZ_FILE"
@@ -192,42 +210,128 @@ jobs:
             done
           fi
 
-          if [ "${UPLOAD_FLAG}" = "true" ]; then
-            ARCHIVE_BASE="sqlfront-db-backup-${TIMESTAMP}"
-            TAR_FILE="${STAGE_DIR}/${ARCHIVE_BASE}.tar.gz"
-            tar -C "$LOCAL_ROOT" -czf "$TAR_FILE" "${TIMESTAMP}"
-
-            ARTIFACT_STAGE="${LOCAL_ROOT}/.artifact-${TIMESTAMP}"
-            mkdir -p "$ARTIFACT_STAGE"
-            chmod 700 "$ARTIFACT_STAGE"
-
-            if command -v openssl >/dev/null 2>&1; then
-              ENC_FILE="${ARTIFACT_STAGE}/${ARCHIVE_BASE}.tar.gz.enc"
-              openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 \
-                -pass env:BACKUP_PASSPHRASE \
-                -in "$TAR_FILE" \
-                -out "$ENC_FILE"
-              DECRYPT_CMD="openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in ${ARCHIVE_BASE}.tar.gz.enc -out ${ARCHIVE_BASE}.tar.gz && tar -xzf ${ARCHIVE_BASE}.tar.gz"
-            elif command -v gpg >/dev/null 2>&1; then
-              ENC_FILE="${ARTIFACT_STAGE}/${ARCHIVE_BASE}.tar.gz.gpg"
-              printf '%s' "$BACKUP_PASSPHRASE" | gpg --batch --yes --passphrase-fd 0 --symmetric --cipher-algo AES256 -o "$ENC_FILE" "$TAR_FILE"
-              DECRYPT_CMD="gpg -d -o ${ARCHIVE_BASE}.tar.gz ${ARCHIVE_BASE}.tar.gz.gpg && tar -xzf ${ARCHIVE_BASE}.tar.gz"
-            else
-              rm -rf "$ARTIFACT_STAGE"
-              echo "ERROR: Neither openssl nor gpg is installed on the runner host." >&2
-              exit 1
-            fi
-
-            {
-              echo "artifact_path=${ENC_FILE}"
-              echo "artifact_stage=${ARTIFACT_STAGE}"
-              echo "artifact_name=${ARCHIVE_BASE}"
-            } >> "$GITHUB_OUTPUT"
-
+          if [ "$DELIVERY" = "local_only" ]; then
             {
               echo ""
-              echo "### 🔐 Encrypted Artifact Ready"
-              echo "Download the artifact **\`${ARCHIVE_BASE}\`** from this workflow run, unzip it, and decrypt locally:"
+              echo "_Snapshot saved locally on server at \`${BACKUP_DIR}\` (\`delivery_method=local_only\`)._"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          ARCHIVE_BASE="sqlfront-db-backup-${TIMESTAMP}"
+          PACK_SUBDIR="${STAGE_DIR}/${TIMESTAMP}"
+          mkdir -p "$PACK_SUBDIR"
+          cp "${BACKUP_DIR}/manifest.txt" "${BACKUP_DIR}/SHA256SUMS.txt" "$PACK_SUBDIR/"
+          case "$PACK_MODE" in
+            sql_gz)
+              cp "${BACKUP_DIR}"/*.sql.gz "$PACK_SUBDIR/"
+              ;;
+            custom_dump)
+              cp "${BACKUP_DIR}"/*.dump "$PACK_SUBDIR/"
+              ;;
+            both)
+              cp "${BACKUP_DIR}"/*.dump "${BACKUP_DIR}"/*.sql.gz "$PACK_SUBDIR/"
+              ;;
+            *)
+              echo "ERROR: Unsupported archive_contents: ${PACK_MODE}" >&2
+              exit 1
+              ;;
+          esac
+
+          TAR_FILE="${STAGE_DIR}/${ARCHIVE_BASE}.tar.gz"
+          tar -C "$STAGE_DIR" -czf "$TAR_FILE" "${TIMESTAMP}"
+
+          ARTIFACT_STAGE="${LOCAL_ROOT}/.artifact-${TIMESTAMP}"
+          mkdir -p "$ARTIFACT_STAGE"
+          chmod 700 "$ARTIFACT_STAGE"
+
+          if command -v openssl >/dev/null 2>&1; then
+            ENC_EXT="tar.gz.enc"
+            ENC_FILE="${ARTIFACT_STAGE}/${ARCHIVE_BASE}.${ENC_EXT}"
+            openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 \
+              -pass env:BACKUP_PASSPHRASE \
+              -in "$TAR_FILE" \
+              -out "$ENC_FILE"
+            DECRYPT_CMD="openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in ${ARCHIVE_BASE}.${ENC_EXT} -out ${ARCHIVE_BASE}.tar.gz && tar -xzf ${ARCHIVE_BASE}.tar.gz"
+          elif command -v gpg >/dev/null 2>&1; then
+            ENC_EXT="tar.gz.gpg"
+            ENC_FILE="${ARTIFACT_STAGE}/${ARCHIVE_BASE}.${ENC_EXT}"
+            printf '%s' "$BACKUP_PASSPHRASE" | gpg --batch --yes --passphrase-fd 0 --symmetric --cipher-algo AES256 -o "$ENC_FILE" "$TAR_FILE"
+            DECRYPT_CMD="gpg -d -o ${ARCHIVE_BASE}.tar.gz ${ARCHIVE_BASE}.${ENC_EXT} && tar -xzf ${ARCHIVE_BASE}.tar.gz"
+          else
+            rm -rf "$ARTIFACT_STAGE"
+            echo "ERROR: Neither openssl nor gpg is installed on the runner host." >&2
+            exit 1
+          fi
+
+          ENC_BYTES="$(wc -c < "$ENC_FILE" | tr -d '[:space:]')"
+          ENC_HUMAN="$(du -h "$ENC_FILE" | cut -f1)"
+          ENC_SHA256="$(sha256sum "$ENC_FILE" | awk '{print $1}')"
+          ENC_FILENAME="${ARCHIVE_BASE}.${ENC_EXT}"
+
+          EFFECTIVE_DELIVERY="$DELIVERY"
+          if [ "$DELIVERY" = "telegram" ]; then
+            if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+              echo "WARNING: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID secret missing; falling back to log_base64."
+              EFFECTIVE_DELIVERY="log_base64"
+            else
+              echo "Sending encrypted archive (${ENC_HUMAN}) via Telegram Bot API..."
+              TG_CODE="$(curl -sS --max-time 90 -o /tmp/tg_resp.$$ -w '%{http_code}' \
+                -F "chat_id=${TELEGRAM_CHAT_ID}" \
+                -F "caption=SQL-Front DB Backup ${TIMESTAMP} (${ENC_HUMAN}, SHA256: ${ENC_SHA256:0:16}...)" \
+                -F "document=@${ENC_FILE}" \
+                "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" || echo '000')"
+              rm -f /tmp/tg_resp.$$
+              if [ "$TG_CODE" = "200" ]; then
+                echo "Telegram delivery succeeded (HTTP 200)."
+              else
+                echo "WARNING: Telegram delivery failed (HTTP ${TG_CODE}); falling back to log_base64."
+                EFFECTIVE_DELIVERY="log_base64"
+              fi
+            fi
+          fi
+
+          {
+            echo "artifact_path=${ENC_FILE}"
+            echo "artifact_stage=${ARTIFACT_STAGE}"
+            echo "artifact_name=${ARCHIVE_BASE}"
+            echo "enc_filename=${ENC_FILENAME}"
+            echo "enc_sha256=${ENC_SHA256}"
+            echo "effective_delivery=${EFFECTIVE_DELIVERY}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo ""
+            echo "### 🔐 Encrypted Archive Info"
+            echo "- **File:** \`${ENC_FILENAME}\` (${ENC_HUMAN}, \`${ENC_BYTES}\` bytes)"
+            echo "- **SHA-256:** \`${ENC_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$EFFECTIVE_DELIVERY" = "log_base64" ]; then
+            {
+              echo ""
+              echo "### 📥 Download via GitHub Actions Log Archive (No Azure Required)"
+              echo "1. Click the **⚙️ gear icon** (top-right of this workflow run page) → **Download log archive** (\`logs_*.zip\`)."
+              echo "2. Extract & decrypt on Windows PowerShell (pass path to downloaded \`logs_*.zip\`):"
+              echo '```powershell'
+              echo '$zip = "$HOME\Downloads\logs_XXXX.zip" # <-- укажи путь к скачанному logs_*.zip'
+              echo 'Add-Type -AssemblyName System.IO.Compression.FileSystem'
+              echo '$z = [IO.Compression.ZipFile]::OpenRead($zip)'
+              echo '$b64 = New-Object System.Text.StringBuilder'
+              echo 'foreach ($e in $z.Entries) { if ($e.FullName -like "*Emit Encrypted Backup*.txt") { $sr = New-Object IO.StreamReader($e.Open()); while (($line = $sr.ReadLine()) -ne $null) { if ($line -match "B64:([A-Za-z0-9+/=]+)") { [void]$b64.Append($Matches[1]) } }; $sr.Close() } }'
+              echo '$z.Dispose()'
+              echo "[IO.File]::WriteAllBytes(\"${ENC_FILENAME}\", [Convert]::FromBase64String(\$b64.ToString()))"
+              echo "(Get-FileHash \"${ENC_FILENAME}\" -Algorithm SHA256).Hash # должен совпасть с ${ENC_SHA256}"
+              echo '```'
+              echo "3. Decrypt & unpack (Git Bash / WSL / Linux / macOS):"
+              echo '```bash'
+              echo "${DECRYPT_CMD}"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$EFFECTIVE_DELIVERY" = "telegram" ]; then
+            {
+              echo ""
+              echo "✅ Sent encrypted file \`${ENC_FILENAME}\` to Telegram. Decrypt locally:"
               echo '```bash'
               echo "${DECRYPT_CMD}"
               echo '```'
@@ -235,12 +339,28 @@ jobs:
           else
             {
               echo ""
-              echo "_Artifact upload skipped (\`upload_artifact=false\`). Snapshot saved locally on server at \`${BACKUP_DIR}\`._"
+              echo "Uploading \`${ENC_FILENAME}\` via \`actions/upload-artifact@v4\`. Decrypt locally:"
+              echo '```bash'
+              echo "${DECRYPT_CMD}"
+              echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      - name: Emit Encrypted Backup (Base64 Log)
+        if: ${{ steps.dump.outputs.effective_delivery == 'log_base64' && steps.dump.outputs.artifact_path != '' }}
+        env:
+          ENC_FILE: ${{ steps.dump.outputs.artifact_path }}
+          ENC_FILENAME: ${{ steps.dump.outputs.enc_filename }}
+          ENC_SHA256: ${{ steps.dump.outputs.enc_sha256 }}
+        run: |
+          set +x
+          set -euo pipefail
+          echo "===BEGIN_ENCRYPTED_BACKUP_B64 filename=${ENC_FILENAME} sha256=${ENC_SHA256}==="
+          base64 -w 76 "$ENC_FILE" | sed 's/^/B64:/'
+          echo "===END_ENCRYPTED_BACKUP_B64 sha256=${ENC_SHA256}==="
+
       - name: Upload Encrypted Backup Artifact
-        if: ${{ steps.dump.outputs.artifact_path != '' }}
+        if: ${{ steps.dump.outputs.effective_delivery == 'github_artifact' && steps.dump.outputs.artifact_path != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.dump.outputs.artifact_name }}
