@@ -5,6 +5,9 @@ on:
     branches:
       - main
       - master
+    paths-ignore:
+      - '.github/workflows/backup-db.yml'
+      - '.github/workflows/debug-logs.yml'
   workflow_dispatch:
     inputs:
       reload_db:
