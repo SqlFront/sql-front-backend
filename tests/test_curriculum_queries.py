@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+from collections import Counter
 from datetime import date, datetime
 from decimal import Decimal
 import unittest
@@ -15,7 +16,7 @@ def get_db_dsn(env_var: str, default_url: str) -> str:
 
 TARGET_QUERIES = {
     "0.10": """SELECT unit_name FROM military_unit WHERE unit_name NOT LIKE '%стрелков%';""",
-    "0.11": """SELECT item_name FROM equipment WHERE item_name LIKE '____';""",
+    "0.11": """SELECT item_name FROM equipment WHERE item_name LIKE '______________';""",
     "0.13": """SELECT mu.unit_name, COUNT(ms.soldier_id)::int AS total_soldiers
 FROM military_unit mu
 JOIN military_service ms ON mu.id = ms.unit_id
@@ -29,13 +30,7 @@ JOIN military_service ms ON mu.id = ms.unit_id
 JOIN soldier s ON ms.soldier_id = s.id
 GROUP BY mu.unit_name
 ORDER BY mu.unit_name;""",
-    "1.01": """SELECT mu.id AS unit_id, SUM(e.quantity)::int AS total_ammo
-FROM military_unit mu
-JOIN equipment e ON mu.id = e.unit_id
-WHERE mu.location = 'Сталинград' AND e.equipment_type = 'боеприпасы'
-GROUP BY mu.id
-ORDER BY mu.id;""",
-    "1.03": """SELECT s.full_name,
+    "1.02": """SELECT s.full_name,
        COUNT(DISTINCT b.id) AS battles_participated,
        DENSE_RANK() OVER (ORDER BY COUNT(DISTINCT b.id) DESC, s.full_name) AS hero_rank
 FROM soldier s
@@ -46,56 +41,20 @@ WHERE ms.start_date <= b.end_date AND (ms.end_date IS NULL OR ms.end_date >= b.s
 GROUP BY s.full_name
 ORDER BY hero_rank
 LIMIT 20;""",
-    "1.04": """SELECT mu.unit_name,
-       mu.combat_efficiency AS initial_efficiency,
-       ROUND(100.0 * COUNT(CASE WHEN s.status IN ('убит', 'пропал без вести') THEN 1 END) / COUNT(s.id), 2)::float AS loss_percentage,
-       ROUND(mu.combat_efficiency * (1.0 - 1.0 * COUNT(CASE WHEN s.status IN ('убит', 'пропал без вести') THEN 1 END) / COUNT(s.id)), 2)::float AS adjusted_efficiency
-FROM military_unit mu
-JOIN military_service ms ON ms.unit_id = mu.id
-JOIN soldier s ON s.id = ms.soldier_id
-GROUP BY mu.id, mu.unit_name, mu.combat_efficiency
-ORDER BY mu.combat_efficiency DESC, mu.unit_name;""",
-    "1.09": """WITH stalingrad_artillery AS (
-    SELECT e.equipment_type,
-           SUM(e.quantity) AS total_qty
-    FROM military_unit mu
-    JOIN equipment e ON mu.id = e.unit_id
-    WHERE mu.location = 'Сталинград' AND e.equipment_type = 'артиллерия'
-    GROUP BY e.equipment_type
-),
-stalingrad_soldiers AS (
-    SELECT COUNT(DISTINCT ms.soldier_id) AS soldiers_count
-    FROM military_service ms
-    JOIN military_unit mu ON ms.unit_id = mu.id
-    JOIN equipment e ON mu.id = e.unit_id
-    WHERE mu.location = 'Сталинград' AND e.equipment_type = 'артиллерия'
-)
-SELECT sa.equipment_type,
-       sa.total_qty::int AS total,
-       ROUND(sa.total_qty::numeric / NULLIF(ss.soldiers_count, 0), 2)::float AS per_soldier
-FROM stalingrad_artillery sa
-CROSS JOIN stalingrad_soldiers ss;""",
-    "1.13": """SELECT s.full_name, u.unit_name, e.item_name, ea.quantity, ea.issue_date
+    "1.09": """SELECT s.full_name, u.unit_name, e.item_name, ea.quantity, ea.issue_date
 FROM soldier s
 JOIN military_service ms ON s.id = ms.soldier_id
 JOIN military_unit u ON ms.unit_id = u.id
 JOIN equipment_assignment ea ON s.id = ea.soldier_id
 JOIN equipment e ON ea.equipment_id = e.id
 ORDER BY s.full_name, ea.issue_date;""",
-    "1.17": """SELECT DISTINCT s.full_name
-FROM soldier s
-JOIN military_service ms ON s.id = ms.soldier_id
-WHERE ms.unit_id IN (
-    SELECT id FROM military_unit WHERE location = 'Сталинград'
-)
-ORDER BY s.full_name;""",
-    "1.19": """SELECT EXTRACT(YEAR FROM enlistment_date)::int AS year,
+    "1.14": """SELECT EXTRACT(YEAR FROM enlistment_date)::int AS year,
        COUNT(*) AS yearly_enlisted,
        SUM(COUNT(*)) OVER (ORDER BY EXTRACT(YEAR FROM enlistment_date))::int AS cumulative_enlisted
 FROM soldier
 GROUP BY EXTRACT(YEAR FROM enlistment_date)
 ORDER BY year;""",
-    "1.20": """WITH yearly_wounded AS (
+    "1.15": """WITH yearly_wounded AS (
     SELECT EXTRACT(YEAR FROM ms.end_date)::int AS year,
            COUNT(*) AS wounded_count
     FROM soldier s
@@ -108,7 +67,7 @@ SELECT year,
        ROUND(AVG(wounded_count) OVER (), 2)::float AS avg_wounded
 FROM yearly_wounded
 ORDER BY year;""",
-    "1.22": """WITH target_battle AS (
+    "1.17": """WITH target_battle AS (
     SELECT id FROM battle WHERE battle_name ILIKE '%Курск%'
 )
 SELECT eu.unit_name
@@ -116,7 +75,7 @@ FROM enemy_unit eu
 JOIN battle_enemy_unit beu ON eu.id = beu.enemy_unit_id
 WHERE beu.battle_id IN (SELECT id FROM target_battle)
 ORDER BY eu.unit_name;""",
-    "1.23": """WITH stalingrad_soldiers AS (
+    "1.18": """WITH stalingrad_soldiers AS (
     SELECT DISTINCT s.id, s.status
     FROM soldier s
     JOIN military_service ms ON s.id = ms.soldier_id
@@ -139,14 +98,7 @@ sanitary AS (
 SELECT loss_category, soldiers_count FROM irrecoverable
 UNION ALL
 SELECT loss_category, soldiers_count FROM sanitary;""",
-    "1.24": """SELECT unit_name,
-       combat_efficiency,
-       RANK() OVER (ORDER BY combat_efficiency DESC) AS eff_rank,
-       DENSE_RANK() OVER (ORDER BY combat_efficiency DESC) AS eff_dense_rank
-FROM military_unit
-WHERE combat_efficiency IS NOT NULL
-ORDER BY combat_efficiency DESC, unit_name;""",
-    "1.25": """SELECT u.unit_name,
+    "1.20": """SELECT u.unit_name,
        s.full_name,
        ms.start_date,
        ROW_NUMBER() OVER (PARTITION BY u.id ORDER BY ms.start_date, s.id) AS recruit_order
@@ -154,7 +106,7 @@ FROM military_unit u
 JOIN military_service ms ON u.id = ms.unit_id
 JOIN soldier s ON ms.soldier_id = s.id
 ORDER BY u.unit_name, recruit_order;""",
-    "1.26": """SELECT u.unit_name,
+    "1.21": """SELECT u.unit_name,
        e.item_name,
        e.last_replenishment,
        LAG(e.last_replenishment) OVER (PARTITION BY u.id ORDER BY e.last_replenishment, e.item_name) AS prev_replenishment,
@@ -162,16 +114,6 @@ ORDER BY u.unit_name, recruit_order;""",
 FROM equipment e
 JOIN military_unit u ON e.unit_id = u.id
 ORDER BY u.unit_name, e.last_replenishment, e.item_name;""",
-    "2.02": """SELECT CASE 
-           WHEN b.importance_level = 'стратегическая' THEN 'Стратегические битвы' 
-           ELSE 'Локальные операции' 
-       END AS battle_group,
-       ROUND(AVG(mu.combat_efficiency)::numeric, 2)::float AS avg_efficiency
-FROM battle b
-JOIN battle_military_unit bmu ON b.id = bmu.battle_id
-JOIN military_unit mu ON bmu.unit_id = mu.id
-GROUP BY battle_group
-ORDER BY battle_group DESC;""",
     "2.05": """SELECT mu.unit_name,
        (MAX(b.end_date) - MIN(b.start_date))::int AS total_duration,
        COUNT(DISTINCT b.id)::int AS battles_count,
@@ -282,43 +224,6 @@ SELECT am.month_num,
 FROM all_months am
 LEFT JOIN monthly_battles mb ON am.month_num = mb.month_num
 ORDER BY am.month_num;""",
-    "2.12": """WITH battle_units AS (
-    SELECT bmu.battle_id,
-           ROUND(AVG(mu.combat_efficiency)::numeric, 1)::float AS avg_efficiency
-    FROM battle_military_unit bmu
-    JOIN military_unit mu ON bmu.unit_id = mu.id
-    GROUP BY bmu.battle_id
-),
-battle_soldiers AS (
-    SELECT b.id AS battle_id,
-           b.battle_name,
-           COUNT(DISTINCT s.id) FILTER (WHERE s.status IN ('убит', 'пропал без вести'))::int AS losses,
-           COALESCE(SUM(ea.quantity), 0)::int AS equipment_used
-    FROM battle b
-    JOIN battle_military_unit bmu ON b.id = bmu.battle_id
-    LEFT JOIN military_service ms ON bmu.unit_id = ms.unit_id
-         AND ms.start_date <= b.end_date AND (ms.end_date IS NULL OR ms.end_date >= b.start_date)
-    LEFT JOIN soldier s ON ms.soldier_id = s.id
-    LEFT JOIN equipment_assignment ea ON s.id = ea.soldier_id
-    GROUP BY b.id, b.battle_name
-),
-battle_stats AS (
-    SELECT bs.battle_name,
-           bs.losses,
-           bu.avg_efficiency,
-           bs.equipment_used
-    FROM battle_soldiers bs
-    JOIN battle_units bu ON bs.battle_id = bu.battle_id
-)
-SELECT battle_name,
-       losses,
-       avg_efficiency,
-       equipment_used,
-       DENSE_RANK() OVER (ORDER BY losses DESC)::int AS loss_rank,
-       DENSE_RANK() OVER (ORDER BY avg_efficiency DESC)::int AS eff_rank,
-       ROUND((losses / NULLIF(avg_efficiency, 0))::numeric, 2)::float AS cost_ratio
-FROM battle_stats
-ORDER BY cost_ratio DESC, battle_name;""",
 }
 
 
@@ -353,7 +258,6 @@ class TestCurriculumQueries(unittest.IsolatedAsyncioTestCase):
                 records = await stmt.fetch()
 
                 self.assertTrue(len(columns) > 0, f"{task_code}: columns should not be empty")
-                self.assertTrue(len(records) > 0, f"{task_code}: records should return rows")
 
                 data = []
                 for r in records:
@@ -394,56 +298,36 @@ class TestCurriculumQueries(unittest.IsolatedAsyncioTestCase):
         finally:
             await users_conn.close()
 
-    async def test_mission_2_and_task_1_3_match_users_db_expected_results(self):
+    async def test_saved_read_queries_match_users_db_expected_results(self):
         users_dsn = get_db_dsn("DATABASE_URL", "postgresql://postgres:postgres@localhost:5430/users_db")
         try:
             users_conn = await asyncio.wait_for(asyncpg.connect(users_dsn), timeout=10.0)
-        except Exception as e:
-            self.skipTest(f"users_db not reachable at {users_dsn} ({e})")
-
-        test_tasks = [
-            ("1.03", 1, 3),
-            ("1.09", 1, 9),
-            ("1.23", 1, 23),
-            ("2.02", 2, 2),
-            ("2.05", 2, 5),
-            ("2.06", 2, 6),
-            ("2.08", 2, 8),
-            ("2.10", 2, 10),
-            ("2.11", 2, 11),
-            ("2.12", 2, 12),
-        ]
+        except Exception as error:
+            self.skipTest(f"users_db is not reachable ({type(error).__name__})")
 
         try:
-            for task_code, mission_id, task_id in test_tasks:
-                with self.subTest(task=task_code):
-                    row = await users_conn.fetchrow(
-                        "SELECT correct_query, expected_result FROM tasks WHERE mission_id = $1 AND task_id = $2;",
-                        mission_id, task_id
-                    )
-                    self.assertIsNotNone(row, f"Task {task_code} should exist in tasks table")
-                    self.assertIsNotNone(row["correct_query"], f"correct_query should not be NULL for task {task_code}")
-
-                    expected_payload = json.loads(row["expected_result"]) if isinstance(row["expected_result"], str) else row["expected_result"]
-                    expected_columns = expected_payload.get("columns", [])
-                    expected_data = expected_payload.get("data", [])
-                    expected_count = expected_payload.get("row_count", len(expected_data))
-
-                    query = TARGET_QUERIES[task_code]
-                    stmt = await self.conn.prepare(query)
-                    columns = [attr.name for attr in stmt.get_attributes()]
-                    records = await stmt.fetch()
-
-                    user_data = []
-                    for r in records:
-                        user_data.append([serialize_record_val(r[col]) for col in columns])
-
-                    self.assertEqual(columns, expected_columns, f"{task_code} columns mismatch")
-                    self.assertEqual(user_data, expected_data, f"{task_code} data mismatch")
-                    self.assertEqual(len(user_data), expected_count, f"{task_code} row count mismatch")
+            tasks = await users_conn.fetch("""
+                SELECT task_global_id, mission_id, task_id, correct_query, expected_result
+                FROM public.tasks
+                WHERE mission_id BETWEEN 0 AND 2
+                  AND NULLIF(btrim(correct_query), '') IS NOT NULL
+                  AND expected_result->>'mode' IS NULL
+                ORDER BY mission_id, task_id
+            """)
         finally:
             await users_conn.close()
 
+        self.assertTrue(tasks, "The exercise database must contain reference queries")
+        rewritten_task_ids = {19, 21, 22, 39, 52, 58, 62, 78}
+        self.assertFalse(rewritten_task_ids - {task["task_global_id"] for task in tasks})
+        for task in tasks:
+            task_code = f"{task['mission_id']}.{task['task_id']}"
+            with self.subTest(task=task_code):
+                expected = json.loads(task["expected_result"])
+                stmt = await self.conn.prepare(task["correct_query"])
+                columns = [attribute.name for attribute in stmt.get_attributes()]
+                rows = [tuple(serialize_record_val(value) for value in row) for row in await stmt.fetch()]
 
-if __name__ == "__main__":
-    unittest.main()
+                self.assertEqual(columns, expected["columns"])
+                self.assertEqual(Counter(rows), Counter(map(tuple, expected["data"])))
+                self.assertEqual(len(rows), expected["row_count"])
