@@ -55,6 +55,7 @@ DEFAULT_COLUMN_DESCRIPTIONS: Dict[str, Dict[str, str]] = {
         "birth_year": "год рождения",
         "gender": "пол",
         "rank": "воинское звание",
+        "specialty": "воинская специальность или должность",
         "branch": "род войск",
         "enlistment_city": "город призыва",
         "enlistment_date": "дата зачисления на службу",
@@ -113,6 +114,7 @@ DEFAULT_COLUMN_DESCRIPTIONS: Dict[str, Dict[str, str]] = {
         "end_date": "дата окончания битвы",
         "location": "место проведения",
         "result": "итог битвы",
+        "outcome": "исход сражения (победа СССР, поражение СССР, тактическая ничья)",
         "importance_level": "уровень важности",
     },
     "battle_military_unit": {

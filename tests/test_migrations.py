@@ -314,6 +314,18 @@ class TestMigrations(unittest.TestCase):
         self.assertIn("Возраст призывника не может быть меньше 16 лет", content)
         self.assertIn("Исключение успешно перехвачено", content)
 
+    def test_qa_game_db_data_hygiene_migration(self):
+        mig = MIGRATIONS_DIR / "game_db" / "004_qa_data_hygiene.sql"
+        self.assertTrue(mig.exists(), "game_db migration 004 must exist")
+        content = mig.read_text(encoding="utf-8")
+        self.assertIn("004_qa_data_hygiene.sql", content)
+        self.assertIn("ADD COLUMN IF NOT EXISTS specialty", content)
+        self.assertIn("ADD COLUMN IF NOT EXISTS outcome", content)
+        self.assertIn("battle_outcome_check", content)
+        self.assertIn('18-я дивизия СС "Хорст Вессель"', content)
+        self.assertIn("Квантунская армия", content)
+        self.assertIn("military_service_id_seq", content)
+
 
 if __name__ == "__main__":
     unittest.main()
