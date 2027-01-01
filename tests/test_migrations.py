@@ -346,6 +346,17 @@ class TestMigrations(unittest.TestCase):
         for gid in (4, 13, 14, 16, 21, 31, 37, 38, 39, 40, 41, 48, 51, 54, 55, 57, 58, 60, 61, 62, 64, 76, 77, 78, 80, 81, 82, 83, 107, 108):
             self.assertIn(f"task_global_id = {gid}", content)
 
+    def test_qa_dml_minor_polish_migration(self):
+        mig = MIGRATIONS_DIR / "users_db" / "022_qa_dml_minor_polish.sql"
+        self.assertTrue(mig.exists(), "users_db migration 022 must exist")
+        content = mig.read_text(encoding="utf-8")
+        self.assertIn("022_qa_dml_minor_polish.sql", content)
+        self.assertIn("YYYY-MM-DD", content)
+        self.assertIn("Цена сражения", content)
+        self.assertIn("LEFT JOIN", content)
+        self.assertIn("task_global_id = 14", content)
+        self.assertNotIn("`battles`", content)
+
 
 if __name__ == "__main__":
     unittest.main()

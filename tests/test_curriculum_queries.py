@@ -292,7 +292,7 @@ battle_stats AS (
 SELECT battle_name, losses, avg_efficiency, equipment_used,
        DENSE_RANK() OVER (ORDER BY losses DESC)::int AS loss_rank,
        DENSE_RANK() OVER (ORDER BY avg_efficiency DESC)::int AS eff_rank,
-       ROUND((losses / NULLIF(avg_efficiency, 0))::numeric, 2)::float AS cost_ratio
+       ROUND((losses * 100.0 / NULLIF(avg_efficiency, 0))::numeric, 2)::float AS cost_ratio
 FROM battle_stats
 ORDER BY cost_ratio DESC, battle_name;""",
 }
