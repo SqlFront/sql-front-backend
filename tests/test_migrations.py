@@ -181,6 +181,182 @@ class TestMigrations(unittest.TestCase):
         self.assertIn('"fallback_tag": "join"', review_fixes)
         self.assertIn("DROP COLUMN IF EXISTS icon", review_fixes)
 
+    def test_exclude_test_accounts_rating_migration(self):
+        mig = MIGRATIONS_DIR / "users_db" / "018_exclude_test_accounts_rating.sql"
+        self.assertTrue(mig.exists(), "users_db migration 018 must exist")
+        content = mig.read_text(encoding="utf-8")
+        self.assertIn("018_exclude_test_accounts_rating.sql", content)
+        self.assertIn("ADD COLUMN IF NOT EXISTS is_test_account BOOLEAN NOT NULL DEFAULT FALSE", content)
+        self.assertIn("idx_users_rating_active", content)
+        self.assertIn("WHERE is_test_account = FALSE", content)
+        self.assertIn("SET is_test_account = TRUE", content)
+
+    def test_qa_missions_3_4_checks_migration(self):
+        mig = MIGRATIONS_DIR / "users_db" / "019_qa_missions_3_4_checks.sql"
+        self.assertTrue(mig.exists(), "users_db migration 019 must exist")
+        content = mig.read_text(encoding="utf-8")
+        self.assertIn("019_qa_missions_3_4_checks.sql", content)
+        self.assertIn("task_global_id = 98", content)
+        self.assertIn("house_cmd", content)
+        self.assertIn("GRANT ALL PRIVILEGES ON podpolye.safehouses TO spies", content)
+        self.assertIn("GRANT ALL PRIVILEGES ON podpolye.safehouses TO PUBLIC", content)
+        self.assertIn("podpolye.sectors(sector)", content)
+        self.assertIn("GRANT USAGE ON SCHEMA podpolye TO commanders WITH GRANT OPTION", content)
+        self.assertIn("FORCE ROW LEVEL SECURITY", content)
+
+    def test_qa_quest_hope_data_hygiene_migration(self):
+        import re
+
+        mig = MIGRATIONS_DIR / "quest_db" / "002_qa_quest_hope_data_hygiene.sql"
+        self.assertTrue(mig.exists(), "quest_db migration 002 must exist")
+        content = mig.read_text(encoding="utf-8")
+
+        # Must preserve idempotency without ON CONFLICT (is_sensitive has no PK/UNIQUE)
+        self.assertNotIn("ON CONFLICT", content.upper())
+        self.assertIn("WHERE NOT EXISTS", content.upper())
+        self.assertIn("COMMENT ON TABLE public.is_sensitive", content)
+        self.assertIn("regexp_replace(coordinates", content)
+        self.assertIn("WHERE coordinates ~ '^54\\.[0-9]{3} N 37\\.[0-9]{3} E$'", content)
+
+        # Must NOT touch chapter_5_* tables
+        for forbidden in (
+            "decision_factory",
+            "public.decision",
+            "public.shifts",
+            "public.guards",
+            "public.storages",
+            "public.explosives",
+            "public.checkpoints",
+            "public.routes",
+            "public.disguise_templates",
+            "public.disguises",
+            "public.items",
+            "public.train_schedule",
+            "public.track_segments",
+        ):
+            self.assertNotIn(forbidden, content)
+
+        # Q-18 reclassification and clarified civilian enterprises
+        self.assertIn("WHERE id IN (30, 66, 68, 69, 70, 76, 96, 98);", content)
+        self.assertIn("SET status = 'military'", content)
+        for cid in (35, 36, 86):
+            self.assertRegex(
+                content,
+                rf"гражданское предприятие, часть продукции реквизируется для нужд оккупационной администрации\.'\s+WHERE\s+id\s*=\s*{cid};",
+            )
+        self.assertIn("Теннисный корт: используется как военный склад.", content)
+
+        # Q-02, Q-07, Q-08, Q-17, Q-19 markers
+        self.assertIn("SET importance = 48 WHERE id = 3;", content)
+        self.assertIn("SET importance = 47 WHERE id = 4;", content)
+        self.assertIn("SET importance = 46 WHERE id = 27;", content)
+        self.assertIn("Арсенал №1: усиленная охрана, бетонные стены, прожекторы", content)
+        self.assertIn("Батарея реактивных миномётов", content)
+        self.assertIn("Секретный склад спецвооружения", content)
+        self.assertIn("53.193 N 30.573 E", content)
+        self.assertIn("Склад боеприпасов №2", content)
+        self.assertIn("Товарная ж/д станция", content)
+        self.assertIn("База ГСМ бронетехники", content)
+        self.assertIn("Узел шифрованной связи", content)
+
+        # Verify all 35 missing is_sensitive rows (66..100) are inserted and match backup dump
+        inserted_pairs = {
+            (int(mid), int(imp))
+            for mid, imp in re.findall(r"\((\d+),\s*(\d+)\)", content)
+            if 66 <= int(mid) <= 100
+        }
+        self.assertEqual({mid for mid, _ in inserted_pairs}, set(range(66, 101)))
+
+        backup_path = MIGRATIONS_DIR.parent / "backups" / "quest_db.sql"
+        backup_text = backup_path.read_text(encoding="utf-8")
+        self.assertIn("COMMENT ON TABLE public.is_sensitive", backup_text)
+        backup_sens = {
+            (int(mid), int(imp))
+            for mid, imp in re.findall(
+                r"INSERT INTO public\.is_sensitive VALUES\((\d+),(\d+)\);", backup_text
+            )
+        }
+        self.assertEqual(len(backup_sens), 100)
+        self.assertTrue(inserted_pairs.issubset(backup_sens))
+
+        for mid in (30, 66, 68, 69, 70, 76, 96, 98):
+            self.assertRegex(
+                backup_text,
+                rf"INSERT INTO public\.map VALUES\({mid},'[^']*','[^']*','53\.\d{{3}} N 30\.\d{{3}} E','military'\);",
+            )
+        for mid in (35, 36, 86):
+            self.assertRegex(
+                backup_text,
+                rf"INSERT INTO public\.map VALUES\({mid},'[^']*','[^']*','53\.\d{{3}} N 30\.\d{{3}} E','civilian'\);",
+            )
+
+    def test_qa_mission5_tests_migration(self):
+        mig = MIGRATIONS_DIR / "users_db" / "020_qa_mission5_tests.sql"
+        self.assertTrue(mig.exists(), "users_db migration 020 must exist")
+        content = mig.read_text(encoding="utf-8")
+        self.assertIn("020_qa_mission5_tests.sql", content)
+        for gid in (106, 107, 108, 109, 110):
+            self.assertIn(f"task_global_id = {gid}", content)
+        self.assertIn("BIGINT", content)
+        self.assertIn("id::int", content)
+        self.assertIn("7-я гвардейская миномётная дивизия", content)
+        self.assertIn("62-я армия", content)
+        self.assertIn("армия", content)
+        self.assertIn("COMMIT", content)
+        self.assertIn("ROLLBACK", content)
+        self.assertIn("Аудит поступления снаряжения", content)
+        self.assertNotIn("Аудит поступления техники", content)
+        self.assertIn("equipment_audit", content)
+        self.assertIn("check_trigger_exists", content)
+        self.assertIn("trg_after_equipment_insert", content)
+        self.assertIn("trg_before_soldier_insert", content)
+        self.assertIn("expected_error_substring", content)
+        self.assertIn("Возраст призывника не может быть меньше 16 лет", content)
+        self.assertIn("Исключение успешно перехвачено", content)
+
+    def test_qa_game_db_data_hygiene_migration(self):
+        mig = MIGRATIONS_DIR / "game_db" / "004_qa_data_hygiene.sql"
+        self.assertTrue(mig.exists(), "game_db migration 004 must exist")
+        content = mig.read_text(encoding="utf-8")
+        self.assertIn("004_qa_data_hygiene.sql", content)
+        self.assertIn("ADD COLUMN IF NOT EXISTS specialty", content)
+        self.assertIn("ADD COLUMN IF NOT EXISTS outcome", content)
+        self.assertIn("battle_outcome_check", content)
+        self.assertIn('18-я дивизия СС "Хорст Вессель"', content)
+        self.assertIn("Квантунская армия", content)
+        self.assertIn("military_service_id_seq", content)
+
+    def test_qa_hidden_test_schema_migration(self):
+        mig = MIGRATIONS_DIR / "game_db" / "005_hidden_test_schema.sql"
+        self.assertTrue(mig.exists(), "game_db migration 005 must exist")
+        content = mig.read_text(encoding="utf-8")
+        self.assertIn("CREATE SCHEMA IF NOT EXISTS game_hidden", content)
+        self.assertIn("70.0", content)
+        self.assertIn("90.0", content)
+        self.assertIn("GRANT USAGE ON SCHEMA game_hidden TO sql_runner", content)
+        self.assertIn("GRANT SELECT ON ALL TABLES IN SCHEMA game_hidden TO sql_runner", content)
+
+    def test_qa_dml_critical_major_tasks_migration(self):
+        mig = MIGRATIONS_DIR / "users_db" / "021_qa_dml_critical_major_tasks.sql"
+        self.assertTrue(mig.exists(), "users_db migration 021 must exist")
+        content = mig.read_text(encoding="utf-8")
+        self.assertIn("021_qa_dml_critical_major_tasks.sql", content)
+        self.assertIn("qa_score_refunds", content)
+        self.assertNotIn("<RECOMPUTE_AFTER_004>", content)
+        for gid in (4, 13, 14, 16, 21, 31, 37, 38, 39, 40, 41, 48, 51, 54, 55, 57, 58, 60, 61, 62, 64, 76, 77, 78, 80, 81, 82, 83, 107, 108):
+            self.assertIn(f"task_global_id = {gid}", content)
+
+    def test_qa_dml_minor_polish_migration(self):
+        mig = MIGRATIONS_DIR / "users_db" / "022_qa_dml_minor_polish.sql"
+        self.assertTrue(mig.exists(), "users_db migration 022 must exist")
+        content = mig.read_text(encoding="utf-8")
+        self.assertIn("022_qa_dml_minor_polish.sql", content)
+        self.assertIn("YYYY-MM-DD", content)
+        self.assertIn("Цена сражения", content)
+        self.assertIn("LEFT JOIN", content)
+        self.assertIn("task_global_id = 14", content)
+        self.assertNotIn("`battles`", content)
+
 
 if __name__ == "__main__":
     unittest.main()

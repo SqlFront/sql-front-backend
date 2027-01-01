@@ -73,8 +73,12 @@ jobs:
           fi
 
           # Ensure standard admin credentials exist in .env if completely absent
+          if [ -f .env ] && [ -n "$(tail -c 1 .env 2>/dev/null || true)" ]; then
+            echo "" >> .env
+          fi
           grep -q "^ADMIN_USERNAME=" .env || echo "ADMIN_USERNAME=admin" >> .env
           grep -q "^ADMIN_PASSWORD=" .env || echo "ADMIN_PASSWORD=admin" >> .env
+          grep -q "^DDL_SANDBOX_BACKEND=" .env || echo "DDL_SANDBOX_BACKEND=pg_sandbox" >> .env
 
           echo "Admin configuration verified in .env: ADMIN_USERNAME=$(grep '^ADMIN_USERNAME=' .env | cut -d= -f2-)"
           
@@ -115,7 +119,7 @@ jobs:
           FROM backend-base-local:latest
           USER root
           WORKDIR /app
-          RUN rm -rf /app/src /app/migrations /app/content /app/templates /app/tests
+          RUN rm -rf /app/src /app/migrations /app/content /app/templates /app/tests /app/scripts
           COPY --chown=appuser:appuser . /app
           USER appuser
           EOF
@@ -162,12 +166,28 @@ jobs:
             build_frontend
           fi
 
+          wait_for_backend() {
+            echo "Waiting for postgres and backend to become healthy (migrations & sandbox bootstrap)..."
+            local attempt=0
+            local status="starting"
+            while [ "$attempt" -lt 30 ]; do
+              status=$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' backend 2>/dev/null || echo "starting")
+              if [ "$status" = "healthy" ]; then
+                echo "Backend container is healthy."
+                return 0
+              fi
+              attempt=$((attempt + 1))
+              sleep 2
+            done
+            echo "WARNING: Backend healthcheck did not reach 'healthy' within 60s (current: ${status:-unknown})."
+            return 0
+          }
+
           # 4. Restart all containers with newly built images
           echo "Restarting containers..."
           docker compose up -d --no-build --remove-orphans
-          
-          echo "Waiting 10 seconds for services to initialize..."
-          sleep 10
+
+          wait_for_backend
           
           # Check if DB reload requested via commit message [reload-db] or workflow dispatch
           COMMIT_MSG=$(git log -1 --pretty=%B)
@@ -181,8 +201,25 @@ jobs:
             docker compose exec -T postgres psql -U postgres -d users_db -f /backups/users_db.sql
             echo "Restarting backend to apply migrations..."
             docker compose restart backend
-            sleep 5
+            wait_for_backend
           fi
+
+          echo "=========================================================="
+          echo "=== Post-Deploy: Sandbox Check & Idempotent Q-01 Refund ==="
+          echo "=========================================================="
+          PG_SUPERUSER=$(grep '^POSTGRES_USER=' .env 2>/dev/null | cut -d= -f2- | tr -d '"' | tr -d "'" || true)
+          PG_SUPERUSER="${PG_SUPERUSER:-postgres}"
+          SBX_EXISTS=$(docker compose exec -T postgres psql -U "$PG_SUPERUSER" -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='quest_sandbox'" 2>/dev/null | tr -d '[:space:]' || true)
+          if [ "$SBX_EXISTS" != "1" ]; then
+            echo "Creating quest_sandbox database via postgres container..."
+            docker compose exec -T postgres psql -U "$PG_SUPERUSER" -d postgres -c "CREATE DATABASE quest_sandbox;" || true
+            docker compose exec -T backend python3 -c "import asyncio; from src.utils.pg_ddl_sandbox import ensure_sandbox_ready; asyncio.run(ensure_sandbox_ready())" || true
+          else
+            echo "quest_sandbox database is present."
+          fi
+
+          echo "Running idempotent Quest 'Hope' T4 (Q-01) penalty refund..."
+          docker compose exec -T backend python3 scripts/refund_quest_t4_penalties.py --apply || echo "Warning: T4 penalty refund skipped (will retry on next run or manual invocation)."
           
           echo "=========================================================="
           echo "=== Container Status ==="

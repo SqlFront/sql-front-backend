@@ -35,6 +35,7 @@
 from __future__ import annotations
 
 import re
+import zoneinfo
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 SUPPORTED = """
@@ -61,7 +62,95 @@ class ModelError(Exception):
 #  Разбор текста на операторы и лексемы
 # =====================================================================
 
-_STMT_STARTERS = {'alter', 'create', 'drop', 'grant', 'revoke', 'insert', 'comment'}
+_STMT_STARTERS = {
+    'alter', 'create', 'drop', 'grant', 'revoke', 'insert', 'comment',
+    'select', 'update', 'delete', 'show',
+}
+
+_NO_SPLIT_AFTER_WORDS = {
+    'as', 'on', 'or', 'and', 'where', 'from', 'join', 'with', 'set',
+    'values', 'do', 'union', 'intersect', 'except', 'all', 'for',
+}
+
+_SCALAR_FUNCS = {
+    "length": (1, 1),
+    "char_length": (1, 1),
+    "character_length": (1, 1),
+    "octet_length": (1, 1),
+    "upper": (1, 1),
+    "lower": (1, 1),
+    "trim": (1, 2),
+    "btrim": (1, 2),
+    "ltrim": (1, 2),
+    "rtrim": (1, 2),
+}
+
+_PG_TZ_ALIASES = {
+    "utc", "gmt", "etc/utc", "etc/gmt", "localtime", "posixrules",
+    "universal", "zulu", "z", "greenwich",
+    "msk", "cet", "cest", "eet", "eest", "wet", "west",
+    "est", "edt", "cst", "cdt", "mst", "mdt", "pst", "pdt",
+    "ist", "jst", "kst",
+}
+
+_FALLBACK_IANA_TZS = {
+    "europe/moscow", "europe/london", "europe/berlin", "europe/paris",
+    "europe/kyiv", "europe/kiev", "europe/minsk", "europe/warsaw",
+    "europe/kaliningrad", "europe/samara", "europe/volgograd", "europe/saratov",
+    "america/new_york", "america/chicago", "america/denver", "america/los_angeles",
+    "america/toronto", "america/sao_paulo",
+    "asia/yekaterinburg", "asia/omsk", "asia/novosibirsk", "asia/krasnoyarsk",
+    "asia/irkutsk", "asia/yakutsk", "asia/vladivostok", "asia/magadan",
+    "asia/kamchatka", "asia/almaty", "asia/tashkent", "asia/tokyo",
+    "asia/shanghai", "asia/singapore", "asia/dubai", "asia/kolkata",
+    "australia/sydney", "pacific/auckland", "africa/cairo",
+    "us/eastern", "us/central", "us/mountain", "us/pacific",
+}
+
+_SYSTEM_TZS = {tz.lower() for tz in zoneinfo.available_timezones()}
+_VALID_TZS = (_SYSTEM_TZS | _PG_TZ_ALIASES) if _SYSTEM_TZS else (_FALLBACK_IANA_TZS | _PG_TZ_ALIASES)
+
+_TZ_OFFSET_RE = re.compile(r"^([+-])(\d{1,2})(?::?([0-5]\d))?$")
+_TZ_NAMED_OFFSET_RE = re.compile(r"^(?:etc/)?(?:gmt|utc)([+-])(\d{1,2})(?::?([0-5]\d))?$")
+
+
+def _is_valid_timezone(value: str) -> bool:
+    low = (value or "").strip().lower()
+    if not low:
+        return False
+    if low in _VALID_TZS:
+        return True
+    m = _TZ_OFFSET_RE.match(low)
+    if m:
+        hour = int(m.group(2))
+        return hour <= 15
+    m2 = _TZ_NAMED_OFFSET_RE.match(low)
+    if m2:
+        hour = int(m2.group(2))
+        return hour <= 14
+    return False
+
+
+def _eval_scalar_func(name: str, args: List[Any]) -> Any:
+    if args[0] is None or (len(args) > 1 and args[1] is None):
+        return None
+    s = str(args[0])
+    if name in ("length", "char_length", "character_length"):
+        return len(s)
+    if name == "octet_length":
+        return len(s.encode("utf-8"))
+    if name == "upper":
+        return s.upper()
+    if name == "lower":
+        return s.lower()
+    chars = str(args[1]) if len(args) == 2 else None
+    if name in ("trim", "btrim"):
+        return s.strip() if chars is None else s.strip(chars)
+    if name == "ltrim":
+        return s.lstrip() if chars is None else s.lstrip(chars)
+    if name == "rtrim":
+        return s.rstrip() if chars is None else s.rstrip(chars)
+    raise ModelError(f"неизвестная функция «{name}»")
 
 
 def split_statements(sql: str) -> List[str]:
@@ -144,9 +233,19 @@ def split_statements(sql: str) -> List[str]:
                     words = re.findall(r"[A-Za-z_]+", sql[k:k+40])
                     first = words[0].lower() if words else ""
                     second = words[1].lower() if len(words) > 1 else ""
+                    prev_words = re.findall(r"[A-Za-z_]+", cur_text)
+                    last_word = prev_words[-1].lower() if prev_words else ""
                     if first == "alter" and second == "column":
                         pass
                     elif first == "drop" and second in ("column", "constraint", "not", "default"):
+                        pass
+                    elif last_word in _NO_SPLIT_AFTER_WORDS:
+                        pass
+                    elif (
+                        first in ("grant", "revoke")
+                        and re.match(r"^\s*ALTER\s+DEFAULT\s+PRIVILEGES\b", cur_text, re.IGNORECASE)
+                        and not any(w.lower() in ("grant", "revoke") for w in prev_words)
+                    ):
                         pass
                     else:
                         out.append("".join(buf))
@@ -306,6 +405,21 @@ class Expr:
             if left is None or right is None:
                 return None
             return _compare(self.op, left, right)
+        if k == "between":
+            left = self._value(self.left, row)
+            low = self._value(self.low, row)
+            high = self._value(self.high, row)
+            ge = None if (left is None or low is None) else _compare(">=", left, low)
+            le = None if (left is None or high is None) else _compare("<=", left, high)
+            if ge is False or le is False:
+                res: Optional[bool] = False
+            elif ge is None or le is None:
+                res = None
+            else:
+                res = True
+            if res is None:
+                return None
+            return (not res) if self.negated else res
         if k == "in":
             left = self._value(self.left, row)
             if left is None:
@@ -331,7 +445,10 @@ class Expr:
             return row.get(node.name)
         if node.kind == "lit":
             return node.value
-        raise ModelError("в условии допустимы только столбцы и литералы")
+        if node.kind == "func":
+            eval_args = [Expr._value(arg, row) for arg in node.args]
+            return _eval_scalar_func(node.name, eval_args)
+        raise ModelError("в условии допустимы только столбцы, литералы и безопасные функции")
 
     def columns(self) -> Set[str]:
         if self.kind in ("and", "or"):
@@ -342,8 +459,13 @@ class Expr:
             return {self.name}
         if self.kind == "lit":
             return set()
+        if self.kind == "func":
+            return set().union(*(a.columns() for a in self.args)) if self.args else set()
+        if self.kind == "between":
+            return self.left.columns() | self.low.columns() | self.high.columns()
         if self.kind == "in":
-            return self.left.columns()
+            extra = set().union(*(v.columns() for v in self.values)) if self.values else set()
+            return self.left.columns() | extra
         if self.kind in ("cmp",):
             return self.left.columns() | self.right.columns()
         if self.kind == "isnull":
@@ -419,7 +541,23 @@ def _atom(c: Cursor) -> Expr:
             c.next()
             p = c.next()
             name = p.text if p.kind == "quoted" else p.text.lower()
-        if c.at_op("(") :                      # приведение типа/функция не поддержаны
+        if c.at_op("("):
+            if name in _SCALAR_FUNCS:
+                arg_toks = c.balanced()
+                if not arg_toks:
+                    raise ModelError(f"функция «{name}(...)» требует аргументы")
+                arg_cursor = Cursor(arg_toks)
+                args: List[Expr] = []
+                while not arg_cursor.eof():
+                    args.append(_or(arg_cursor))
+                    if not arg_cursor.take_op(","):
+                        break
+                if not arg_cursor.eof():
+                    raise ModelError(f"некорректный список аргументов функции «{name}»")
+                min_a, max_a = _SCALAR_FUNCS[name]
+                if not (min_a <= len(args) <= max_a):
+                    raise ModelError(f"функция «{name}» ожидает от {min_a} до {max_a} аргументов")
+                return Expr("func", name=name, args=args)
             raise ModelError(f"вызов «{name}(...)» модель в условии не понимает")
         if c.at_op("::"):
             raise ModelError("приведение типа в условии модель не понимает")
@@ -449,8 +587,13 @@ def _predicate(c: Cursor) -> Expr:
             values.append(_atom(items))
             items.take_op(",")
         return Expr("in", left=left, values=values, negated=negated)
+    if c.take("BETWEEN"):
+        low = _atom(c)
+        c.expect("AND")
+        high = _atom(c)
+        return Expr("between", left=left, low=low, high=high, negated=negated)
     if negated:
-        raise ModelError("после NOT ожидалось IN")
+        raise ModelError("после NOT ожидалось IN или BETWEEN")
 
     if c.at_op("=", "<>", "!=", ">", "<", ">="):
         op = c.next().text
@@ -548,10 +691,13 @@ class Table:
 # =====================================================================
 
 class Model:
-    def __init__(self, database="quest_sandbox"):
+    def __init__(self, database="quest_sandbox", allow_dml_inspection=False):
         self.database = database
+        self.allow_dml_inspection = allow_dml_inspection
+        self.current_role = "owner"
         self.search_path = ["public"]
         self.schemas = {"public"}
+        self.schema_owners = {"public": "owner"}
         self.tables = {}
         self.indexes = {}
         self.views = {}
@@ -563,6 +709,8 @@ class Model:
         self.default_privs = []
         self.policies = {}
         self.db_settings = {}
+        self.last_select_result = None
+        self.last_tag = ""
 
     # ------------------------------------------------------------ вспомогательное
 
@@ -605,6 +753,15 @@ class Model:
             self._set(c)
         elif head == "COMMENT":
             _rest(c)                      # пояснение к объекту ничего не меняет
+            self.last_tag = "COMMENT"
+        elif self.allow_dml_inspection and head == "SELECT":
+            self._select(c)
+        elif self.allow_dml_inspection and head == "DELETE":
+            self._delete(c)
+        elif self.allow_dml_inspection and head == "UPDATE":
+            self._update(c)
+        elif self.allow_dml_inspection and head == "SHOW":
+            self._show(c)
         else:
             raise ModelError(
                 "оператор «%s» в заданиях этого квеста не используется"
@@ -623,8 +780,7 @@ class Model:
         if not (c.take_op("=") or c.take("TO")):
             raise ModelError("после имени параметра ожидалось TO или =")
         if param.lower() == "search_path":
-            self.search_path = [t.text.strip('"').lower()
-                                for t in _rest(c) if t.kind in ("word", "quoted", "str")]
+            self.search_path = _parse_search_path(_rest(c))
         else:
             _rest(c)
 
@@ -637,9 +793,12 @@ class Model:
         unique = c.take("UNIQUE")
         if c.take("SCHEMA"):
             c.take("IF"); c.take("NOT"); c.take("EXISTS")
-            self.schemas.add(c.name())
+            sname = c.name()
+            auth_owner = None
             if c.take("AUTHORIZATION"):
-                c.name()
+                auth_owner = c.name()
+            self.schemas.add(sname)
+            self.schema_owners[sname] = auth_owner or self.current_role
             return
         if c.take("TABLE"):
             c.take("IF"); c.take("NOT"); c.take("EXISTS")
@@ -668,15 +827,34 @@ class Model:
         schema = qname.split(".")[0]
         if schema not in self.schemas:
             raise ModelError("схемы %s не существует" % schema)
-        t = Table(qname)
+        t = Table(qname, owner=self.current_role)
         body = Cursor(c.balanced())
         while not body.eof():
             self._table_element(body, t)
             if not body.take_op(","):
                 break
+        col_names = {col.name for col in t.columns}
+        for pk_col in t.pk:
+            if pk_col not in col_names:
+                raise ModelError("в таблице %s нет столбца %s" % (qname, pk_col))
+        for uq in t.uniques:
+            for uc in uq:
+                if uc not in col_names:
+                    raise ModelError("в таблице %s нет столбца %s" % (qname, uc))
+        for expr in t.checks:
+            for cname in expr.columns():
+                if cname not in col_names:
+                    raise ModelError("в таблице %s нет столбца %s" % (qname, cname))
+        for fk in t.fks:
+            for fc in fk["columns"]:
+                if fc not in col_names:
+                    raise ModelError("в таблице %s нет столбца %s" % (qname, fc))
+            if fk["ref_table"] == qname:
+                self._validate_fk_target(t, fk["ref_columns"])
         self.tables[qname] = t
         for entry in self.default_privs:
-            if entry["schema"] == schema and entry["objtype"] == "r":
+            if (entry.get("for_role", self.current_role) == t.owner
+                    and entry["schema"] == schema and entry["objtype"] == "r"):
                 g = self.grants.setdefault((entry["grantee"], "table", qname), {})
                 for p in entry["privs"]:
                     g.setdefault(p, False)
@@ -701,26 +879,52 @@ class Model:
                 idx = self.indexes.get(c.name())
                 if idx is None:
                     raise ModelError("такого индекса нет")
-                t.pk = list(idx["columns"])
+                cols = list(idx["columns"])
             else:
-                t.pk = _name_list(c.balanced())
-            for name in t.pk:
+                cols = _name_list(c.balanced())
+            prev_pk = list(t.pk)
+            prev_nn = {}
+            for name in cols:
                 col = t.column(name)
                 if col:
+                    prev_nn[name] = col.not_null
                     col.not_null = True
-            return
+            t.pk = cols
+            return ("pk", (cols, prev_pk, prev_nn))
         if c.take("UNIQUE"):
-            t.uniques.append(_name_list(c.balanced()))
-            return
+            cols = _name_list(c.balanced())
+            t.uniques.append(cols)
+            return ("unique", cols)
         if c.take("FOREIGN"):
             c.expect("KEY")
             cols = _name_list(c.balanced())
-            self._references(c, t, cols)
-            return
+            fk = self._references(c, t, cols)
+            return ("fk", fk)
         if c.take("CHECK"):
-            t.checks.append(parse_expr(c.balanced()))
-            return
+            expr = parse_expr(c.balanced())
+            t.checks.append(expr)
+            return ("check", expr)
         raise ModelError("неизвестное ограничение таблицы")
+
+    def _validate_fk_target(self, ref, ref_cols):
+        if not ref_cols:
+            raise ModelError("у таблицы %s нет первичного ключа для внешнего ключа" % ref.qname)
+        ref_col_names = {col.name for col in ref.columns}
+        for rc in ref_cols:
+            if rc not in ref_col_names:
+                raise ModelError("в таблице %s нет столбца %s" % (ref.qname, rc))
+        valid_keys = []
+        if ref.pk:
+            valid_keys.append(list(ref.pk))
+        valid_keys.extend(list(u) for u in ref.uniques)
+        for ix in self.indexes.values():
+            if ix["table"] == ref.qname and ix["unique"] and not ix.get("partial"):
+                valid_keys.append(list(ix["columns"]))
+        if list(ref_cols) not in valid_keys:
+            raise ModelError(
+                "на столбцы (%s) таблицы %s нет ограничения UNIQUE или PRIMARY KEY"
+                % (", ".join(ref_cols), ref.qname)
+            )
 
     def _references(self, c, t, cols):
         c.expect("REFERENCES")
@@ -739,12 +943,19 @@ class Model:
                 on_delete = action
             else:
                 on_update = action
+        is_self = (ref_table == t.qname)
+        ref = t if is_self else self.tables.get(ref_table)
+        if ref is None:
+            raise ModelError("таблицы %s не существует" % ref_table)
         if not ref_cols:
-            ref = self.tables.get(ref_table)
-            ref_cols = list(ref.pk) if ref else []
-        t.fks.append({"columns": cols, "ref_table": ref_table,
-                      "ref_columns": ref_cols, "on_delete": on_delete,
-                      "on_update": on_update})
+            ref_cols = list(ref.pk)
+        if not is_self:
+            self._validate_fk_target(ref, ref_cols)
+        fk = {"columns": cols, "ref_table": ref_table,
+              "ref_columns": ref_cols, "on_delete": on_delete,
+              "on_update": on_update}
+        t.fks.append(fk)
+        return fk
 
     def _column_def(self, c, t):
         name = c.name()
@@ -828,6 +1039,13 @@ class Model:
             partial = True
         if table not in self.tables:
             raise ModelError("таблицы %s не существует" % table)
+        t = self.tables[table]
+        col_names = {col.name for col in t.columns}
+        for col in cols:
+            if col not in col_names:
+                raise ModelError("в таблице %s нет столбца %s" % (table, col))
+        if unique and not partial:
+            self._validate_unique_rows(t, cols)
         self.indexes[name or (table + "_idx")] = {
             "table": table, "columns": cols, "unique": unique,
             "method": method, "partial": partial}
@@ -842,10 +1060,19 @@ class Model:
         self.views[name] = {"columns": cols, "body": body}
 
     def _create_role(self, c, login_default=False):
+        nxt = c.peek(1)
+        if c.peek() and c.peek().kind == "word" and c.peek().up == "IF" and nxt and nxt.kind == "word" and nxt.up == "NOT":
+            raise ModelError("синтаксическая ошибка около «NOT»: CREATE ROLE не поддерживает IF NOT EXISTS")
         name = c.name()
+        if name == PUBLIC or name.upper() == PUBLIC:
+            raise ModelError("имя роли «PUBLIC» зарезервировано")
+        if name in self.roles:
+            raise ModelError("роль %s уже существует" % name)
         role = {"login": login_default, "inherit": True, "superuser": False,
                 "createrole": False, "createdb": False, "bypassrls": False}
         c.take("WITH")
+        pending_parents: List[str] = []
+        pending_children: List[Tuple[str, bool]] = []
         while not c.eof():
             if c.take("LOGIN"):
                 role["login"] = True
@@ -856,14 +1083,35 @@ class Model:
             elif c.take("INHERIT"):
                 role["inherit"] = True
             elif c.take("PASSWORD"):
-                c.next()
+                tok = c.next()
+                if tok.kind != "str" and not (tok.kind == "word" and tok.up == "NULL"):
+                    raise ModelError("после PASSWORD ожидалась строка или NULL")
+            elif c.take("CONNECTION"):
+                c.expect("LIMIT")
+                tok = c.next()
+                if tok.kind != "num":
+                    raise ModelError("после CONNECTION LIMIT ожидалось число")
+            elif c.take("VALID"):
+                c.expect("UNTIL")
+                tok = c.next()
+                if tok.kind != "str":
+                    raise ModelError("после VALID UNTIL ожидалась строка")
             elif c.take("IN"):
                 c.expect("ROLE", "GROUP")
                 for parent in _split_names(c):
-                    self.memberships.setdefault(name, set()).add(parent)
-            elif c.take("ROLE", "ADMIN", "USER"):
+                    if parent == PUBLIC:
+                        raise ModelError("роль PUBLIC нельзя указывать в IN ROLE")
+                    if parent not in self.roles:
+                        raise ModelError("роли %s не существует" % parent)
+                    pending_parents.append(parent)
+            elif c.at("ROLE", "ADMIN", "USER"):
+                opt = c.next().up
                 for child in _split_names(c):
-                    self.memberships.setdefault(child, set()).add(name)
+                    if child == PUBLIC:
+                        raise ModelError("роль PUBLIC нельзя указывать в %s" % opt)
+                    if child not in self.roles:
+                        raise ModelError("роли %s не существует" % child)
+                    pending_children.append((child, opt == "ADMIN"))
             elif c.take("SUPERUSER"):
                 role["superuser"] = True
             elif c.take("CREATEROLE"):
@@ -873,18 +1121,24 @@ class Model:
             elif c.take("BYPASSRLS"):
                 role["bypassrls"] = True
             elif c.take("NOSUPERUSER", "NOCREATEDB", "NOCREATEROLE", "REPLICATION",
-                        "NOREPLICATION", "NOBYPASSRLS", "CONNECTION",
-                        "VALID", "UNTIL", "LIMIT"):
+                        "NOREPLICATION", "NOBYPASSRLS"):
                 continue
             else:
-                c.next()
+                bad = c.peek().text if c.peek() else "конец"
+                raise ModelError("синтаксическая ошибка в CREATE ROLE около «%s»" % bad)
         self.roles[name] = role
+        for parent in pending_parents:
+            self.memberships.setdefault(name, set()).add(parent)
+        for child, is_admin in pending_children:
+            self.memberships.setdefault(child, set()).add(name)
+            if is_admin:
+                self.admin_options.add((child, name))
 
     def _create_policy(self, c):
         name = c.name()
         c.expect("ON")
         table = self.qualify(c.name())
-        cmd, roles, using = "ALL", [], None
+        cmd, roles, using, with_check = "ALL", [], None, None
         if c.take("AS"):
             c.expect("PERMISSIVE", "RESTRICTIVE")
         if c.take("FOR"):
@@ -895,11 +1149,35 @@ class Model:
             using = parse_expr(c.balanced())
         if c.take("WITH"):
             c.expect("CHECK")
-            c.balanced()
+            with_check = parse_expr(c.balanced())
         if table not in self.tables:
             raise ModelError("таблицы %s не существует" % table)
-        self.policies[name] = {"table": table, "cmd": cmd,
-                               "roles": roles or [PUBLIC], "using": using}
+        if (table, name) in self.policies:
+            raise ModelError("политика «%s» для таблицы %s уже существует" % (name, table))
+        if cmd in ("SELECT", "DELETE") and with_check is not None:
+            raise ModelError("политика FOR %s не поддерживает WITH CHECK" % cmd)
+        eff_roles = roles or [PUBLIC]
+        for r in eff_roles:
+            if r != PUBLIC and r not in self.roles:
+                raise ModelError("роли %s не существует" % r)
+        t = self.tables[table]
+        col_names = {col.name for col in t.columns}
+        if using is not None:
+            for col in using.columns():
+                if col not in col_names:
+                    raise ModelError("в таблице %s нет столбца %s" % (table, col))
+        if with_check is not None:
+            for col in with_check.columns():
+                if col not in col_names:
+                    raise ModelError("в таблице %s нет столбца %s" % (table, col))
+        self.policies[(table, name)] = {
+            "name": name,
+            "table": table,
+            "cmd": cmd,
+            "roles": eff_roles,
+            "using": using,
+            "with_check": with_check,
+        }
 
     # ------------------------------------------------------------ ALTER
 
@@ -914,6 +1192,8 @@ class Model:
             return
         if c.take("DATABASE"):
             db = c.name()
+            if db.lower() != self.database.lower():
+                raise ModelError("базы данных «%s» не существует" % db)
             c.expect("SET")
             self._set_db_param(c, db)
             return
@@ -926,6 +1206,8 @@ class Model:
                 c.next()
                 c.expect("IN"); c.expect("DATABASE")
                 db = c.name()
+                if db.lower() != self.database.lower():
+                    raise ModelError("базы данных «%s» не существует" % db)
                 c.expect("SET")
                 self._set_db_param(c, db)
                 return
@@ -951,27 +1233,39 @@ class Model:
             param = c.name()
             if not (c.take_op("=") or c.take("TO")):
                 raise ModelError("после имени параметра ожидалось TO или =")
-        value = "".join(_literal_text(t) for t in _rest(c)).replace(" ", "")
+        raw_toks = _rest(c)
         param = param.lower()
-        if param == "timezone":
+        if param == "search_path":
+            value = _format_search_path(_parse_search_path(raw_toks))
+        elif param == "timezone":
+            raw_val = "".join(_literal_text(t) for t in raw_toks).strip()
+            if not _is_valid_timezone(raw_val):
+                raise ModelError("недопустимый часовой пояс «%s»" % raw_val)
             # Имена часовых поясов в PostgreSQL регистронезависимы.
-            value = value.upper()
+            value = raw_val.upper()
+        else:
+            value = "".join(_literal_text(t) for t in raw_toks).replace(" ", "")
         self.db_settings.setdefault(db, {})[param] = value
 
     def _alter_table(self, c, t):
         while True:
             if c.take("ADD"):
+                added = None
                 if c.take("CONSTRAINT"):
                     c.name()
-                    self._table_constraint(c, t)
+                    added = self._table_constraint(c, t)
                 elif c.at("PRIMARY", "UNIQUE", "FOREIGN", "CHECK"):
-                    self._table_constraint(c, t)
+                    added = self._table_constraint(c, t)
                 else:
                     c.take("COLUMN")
                     c.take("IF"); c.take("NOT"); c.take("EXISTS")
                     self._column_def(c, t)
+                not_valid = False
                 if c.take("NOT"):
-                    c.expect("VALID")         # добавлено без пересчёта существующих строк
+                    c.expect("VALID")
+                    not_valid = True
+                if added is not None:
+                    self._validate_added_constraint(t, added, not_valid)
             elif c.take("ALTER"):
                 c.take("COLUMN")
                 name = c.name()
@@ -1045,12 +1339,27 @@ class Model:
 
     def _alter_default_privileges(self, c):
         schema = None
+        for_roles: List[str] = []
         while c.at("FOR", "IN"):
-            c.next()
-            if c.take("ROLE", "USER"):
-                _split_names(c)
-            elif c.take("SCHEMA"):
+            kw = c.next().up
+            if kw == "FOR":
+                c.expect("ROLE", "USER")
+                for_roles.extend(_split_names(c, keep_public=True))
+            elif kw == "IN":
+                c.expect("SCHEMA")
                 schema = c.name()
+        if schema is not None and schema not in self.schemas:
+            raise ModelError("схемы %s не существует" % schema)
+        if not for_roles:
+            for_roles = [self.current_role]
+        eff_mine = self.effective_roles(self.current_role)
+        for r in for_roles:
+            if r == PUBLIC:
+                raise ModelError("в FOR ROLE нельзя указывать PUBLIC")
+            if r != self.current_role and r not in self.roles:
+                raise ModelError("роли %s не существует" % r)
+            if r != self.current_role and r not in eff_mine:
+                raise ModelError("необходимо быть членом роли «%s»" % r)
         revoke = c.at("REVOKE")
         c.expect("GRANT", "REVOKE")
         privs = _priv_list(c)
@@ -1060,20 +1369,32 @@ class Model:
                 "TYPES": "T", "SCHEMAS": "n"}[objtype]
         c.expect("TO", "FROM")
         grantees = _split_names(c, keep_public=True)
-        if privs == ["ALL"]:
-            privs = list(ALL_TABLE_PRIVS)
         for g in grantees:
-            slot = None
-            for e in self.default_privs:
-                if (e["schema"] == schema and e["grantee"] == g
-                        and e["objtype"] == code):
-                    slot = e
-                    break
-            if slot is None:
-                slot = {"schema": schema, "objtype": code, "grantee": g, "privs": []}
-                self.default_privs.append(slot)
-            have = set(slot["privs"])
-            slot["privs"] = sorted((have - set(privs)) if revoke else (have | set(privs)))
+            if g != PUBLIC and g not in self.roles:
+                raise ModelError("роли %s не существует" % g)
+        if privs == ["ALL"]:
+            privs = {
+                "TABLES": list(ALL_TABLE_PRIVS),
+                "SCHEMAS": list(ALL_SCHEMA_PRIVS),
+                "SEQUENCES": ["USAGE", "SELECT", "UPDATE"],
+                "FUNCTIONS": ["EXECUTE"],
+                "TYPES": ["USAGE"],
+            }[objtype]
+        for for_role in for_roles:
+            for g in grantees:
+                slot = None
+                for e in self.default_privs:
+                    if (e.get("for_role", self.current_role) == for_role
+                            and e["schema"] == schema and e["grantee"] == g
+                            and e["objtype"] == code):
+                        slot = e
+                        break
+                if slot is None:
+                    slot = {"for_role": for_role, "schema": schema,
+                            "objtype": code, "grantee": g, "privs": []}
+                    self.default_privs.append(slot)
+                have = set(slot["privs"])
+                slot["privs"] = sorted((have - set(privs)) if revoke else (have | set(privs)))
         self.default_privs = [e for e in self.default_privs if e["privs"]]
 
     # ------------------------------------------------------------ DROP
@@ -1090,7 +1411,9 @@ class Model:
         elif what in ("ROLE", "USER"):
             self.roles.pop(name, None)
         elif what == "POLICY":
-            self.policies.pop(name, None)
+            c.expect("ON")
+            table = self.qualify(c.name())
+            self.policies.pop((table, name), None)
         elif what == "INDEX":
             self.indexes.pop(name, None)
         elif what == "VIEW":
@@ -1117,14 +1440,20 @@ class Model:
                 c.take("OPTION")
                 c.take("INHERIT"); c.take("SET"); c.take("TRUE"); c.take("FALSE")
             c.take("CASCADE"); c.take("RESTRICT")
+            for r in roles:
+                if r == PUBLIC or r not in self.roles:
+                    raise ModelError("роли %s не существует" % r)
+            for m in members:
+                if m == PUBLIC:
+                    raise ModelError("нельзя включать PUBLIC в роль")
+                if m not in self.roles:
+                    raise ModelError("роли %s не существует" % m)
             for m in members:
                 for r in roles:
                     if revoke:
                         self.memberships.get(m, set()).discard(r)
                         self.admin_options.discard((m, r))
                     else:
-                        if r not in self.roles:
-                            raise ModelError("роли %s не существует" % r)
                         self.memberships.setdefault(m, set()).add(r)
                         if admin:
                             self.admin_options.add((m, r))
@@ -1143,6 +1472,9 @@ class Model:
             if c.take("ALL"):
                 c.expect("TABLES"); c.expect("IN"); c.expect("SCHEMA")
                 schemas = _split_names(c)
+                for s in schemas:
+                    if s not in self.schemas:
+                        raise ModelError("схемы %s не существует" % s)
                 objs = [q for q in self.tables if q.split(".")[0] in schemas]
             else:
                 objs = [self.qualify(n) for n in _split_names(c)]
@@ -1165,6 +1497,16 @@ class Model:
                 if kind == "schema" and obj not in self.schemas:
                     raise ModelError("схемы %s не существует" % obj)
                 if cols:
+                    if obj in self.tables:
+                        valid_cols = {col.name for col in self.tables[obj].columns}
+                        for col in cols:
+                            if col not in valid_cols:
+                                raise ModelError("в таблице %s нет столбца %s" % (obj, col))
+                    elif obj in self.views and self.views[obj]["columns"]:
+                        valid_cols = set(self.views[obj]["columns"])
+                        for col in cols:
+                            if col not in valid_cols:
+                                raise ModelError("в представлении %s нет столбца %s" % (obj, col))
                     slot = self.column_grants.setdefault((g, obj), {})
                     for col in cols:
                         cur = slot.setdefault(col, {})
@@ -1173,6 +1515,10 @@ class Model:
                                 cur.pop(p, None)
                             else:
                                 cur[p] = cur.get(p, False) or grant_option
+                        if revoke and not cur:
+                            slot.pop(col, None)
+                    if revoke and not slot:
+                        self.column_grants.pop((g, obj), None)
                     continue
                 key = (g, kind, obj)
                 cur = self.grants.setdefault(key, {})
@@ -1222,12 +1568,338 @@ class Model:
                 full[col.name] = None
         return full
 
+    def _validate_unique_rows(self, t, cols):
+        seen = set()
+        for existing in t.rows:
+            if any(existing.get(col) is None for col in cols):
+                continue
+            key = tuple(_norm(existing.get(col)) for col in cols)
+            if key in seen:
+                raise ModelError(
+                    "существующие строки таблицы %s нарушают уникальность (%s)"
+                    % (t.qname, ", ".join(cols))
+                )
+            seen.add(key)
+
+    def _validate_added_constraint(self, t, added, not_valid):
+        kind, payload = added
+        col_names = {col.name for col in t.columns}
+        if kind == "check":
+            for cname in payload.columns():
+                if cname not in col_names:
+                    t.checks.pop()
+                    raise ModelError("в таблице %s нет столбца %s" % (t.qname, cname))
+            if not not_valid:
+                for row in t.rows:
+                    if payload.evaluate(row) is False:
+                        t.checks.pop()
+                        raise ModelError("существующие строки нарушают ограничение CHECK таблицы %s" % t.qname)
+        elif kind == "fk":
+            for fc in payload["columns"]:
+                if fc not in col_names:
+                    t.fks.pop()
+                    raise ModelError("в таблице %s нет столбца %s" % (t.qname, fc))
+            if not not_valid:
+                ref = self.tables[payload["ref_table"]]
+                ref_cols = payload["ref_columns"] or ref.pk
+                for row in t.rows:
+                    vals = [row.get(c) for c in payload["columns"]]
+                    if any(v is None for v in vals):
+                        continue
+                    probe_key = tuple(_norm(v) for v in vals)
+                    found = any(
+                        tuple(_norm(r.get(rc)) for rc in ref_cols) == probe_key
+                        for r in ref.rows
+                    )
+                    if not found:
+                        t.fks.pop()
+                        raise ModelError(
+                            "существующие строки таблицы %s нарушают внешний ключ на %s"
+                            % (t.qname, payload["ref_table"])
+                        )
+        elif kind == "unique":
+            if not_valid:
+                t.uniques.pop()
+                raise ModelError("NOT VALID не поддерживается для UNIQUE")
+            for col in payload:
+                if col not in col_names:
+                    t.uniques.pop()
+                    raise ModelError("в таблице %s нет столбца %s" % (t.qname, col))
+            try:
+                self._validate_unique_rows(t, payload)
+            except ModelError:
+                t.uniques.pop()
+                raise
+        elif kind == "pk":
+            cols, prev_pk, prev_nn = payload
+            def _restore_pk():
+                t.pk = prev_pk
+                for cname, was_nn in prev_nn.items():
+                    col_obj = t.column(cname)
+                    if col_obj is not None:
+                        col_obj.not_null = was_nn
+            if not_valid:
+                _restore_pk()
+                raise ModelError("NOT VALID не поддерживается для PRIMARY KEY")
+            for col in cols:
+                if col not in col_names:
+                    _restore_pk()
+                    raise ModelError("в таблице %s нет столбца %s" % (t.qname, col))
+            for row in t.rows:
+                if any(row.get(col) is None for col in cols):
+                    _restore_pk()
+                    raise ModelError("существующие строки содержат NULL в PRIMARY KEY таблицы %s" % t.qname)
+            try:
+                self._validate_unique_rows(t, cols)
+            except ModelError:
+                _restore_pk()
+                raise
+
+    def _delete(self, c):
+        c.expect("DELETE"); c.expect("FROM")
+        qname = self.qualify(c.name())
+        if qname not in self.tables:
+            raise ModelError("таблицы %s не существует" % qname)
+        t = self.tables[qname]
+        where_expr = None
+        if c.take("WHERE"):
+            where_expr = parse_expr(_rest(c))
+            col_names = {col.name for col in t.columns}
+            for cname in where_expr.columns():
+                if cname not in col_names:
+                    raise ModelError("в таблице %s нет столбца %s" % (qname, cname))
+        victims = [r for r in t.rows if where_expr is None or where_expr.evaluate(r) is True]
+        deleted = self._delete_rows_cascade(t, victims)
+        self.last_tag = f"DELETE {deleted}"
+        self.last_select_result = None
+
+    def _delete_rows_cascade(self, t, victims):
+        if not victims:
+            return 0
+        victim_ids = {id(r) for r in victims}
+        pending_cascades = []
+        pending_nulls = []
+        pending_defaults = []
+        for other in self.tables.values():
+            for fk in other.fks:
+                if fk["ref_table"] != t.qname:
+                    continue
+                ref_cols = fk["ref_columns"] or t.pk
+                fk_cols = fk["columns"]
+                victim_keys = {
+                    tuple(_norm(v.get(rc)) for rc in ref_cols)
+                    for v in victims
+                    if not any(v.get(rc) is None for rc in ref_cols)
+                }
+                if not victim_keys:
+                    continue
+                hits = [
+                    r for r in other.rows
+                    if id(r) not in (victim_ids if other is t else set())
+                    and not any(r.get(fc) is None for fc in fk_cols)
+                    and tuple(_norm(r.get(fc)) for fc in fk_cols) in victim_keys
+                ]
+                if not hits:
+                    continue
+                if fk["on_delete"] == "CASCADE":
+                    pending_cascades.append((other, hits))
+                elif fk["on_delete"] == "SET NULL":
+                    pending_nulls.append((fk_cols, hits))
+                elif fk["on_delete"] == "SET DEFAULT":
+                    pending_defaults.append((other, fk_cols, hits))
+                else:
+                    raise ModelError("на строку ссылается связанная таблица %s" % other.qname)
+        for other, hits in pending_cascades:
+            self._delete_rows_cascade(other, hits)
+        for fk_cols, hits in pending_nulls:
+            for r in hits:
+                for fc in fk_cols:
+                    r[fc] = None
+        for other, fk_cols, hits in pending_defaults:
+            for r in hits:
+                for fc in fk_cols:
+                    col = other.column(fc)
+                    r[fc] = ("<" + (col.default_text or "default") + ">") if (col and col.has_default) else None
+        t.rows = [r for r in t.rows if id(r) not in victim_ids]
+        return len(victims)
+
+    def _update(self, c):
+        c.expect("UPDATE")
+        qname = self.qualify(c.name())
+        if qname not in self.tables:
+            raise ModelError("таблицы %s не существует" % qname)
+        t = self.tables[qname]
+        c.expect("SET")
+        assignments = []
+        while True:
+            col_name = c.name()
+            if t.column(col_name) is None:
+                raise ModelError("в таблице %s нет столбца %s" % (qname, col_name))
+            c.expect_op("=")
+            val_toks = []
+            paren = 0
+            while not c.eof():
+                if paren == 0 and (c.at_op(",") or c.at("WHERE")):
+                    break
+                tok = c.next()
+                if tok.kind == "op" and tok.text == "(":
+                    paren += 1
+                elif tok.kind == "op" and tok.text == ")":
+                    paren = max(0, paren - 1)
+                val_toks.append(tok)
+            assignments.append((col_name, _parse_update_value(val_toks, t.column(col_name))))
+            if not c.take_op(","):
+                break
+        where_expr = None
+        if c.take("WHERE"):
+            where_expr = parse_expr(_rest(c))
+            col_names = {col.name for col in t.columns}
+            for cname in where_expr.columns():
+                if cname not in col_names:
+                    raise ModelError("в таблице %s нет столбца %s" % (qname, cname))
+        targets = [r for r in t.rows if where_expr is None or where_expr.evaluate(r) is True]
+        staged = []
+        for row in targets:
+            new_row = dict(row)
+            for col_name, val in assignments:
+                new_row[col_name] = val
+            staged.append((row, new_row))
+        staged_map = {id(orig): upd for orig, upd in staged}
+        old_rows = t.rows
+        try:
+            for orig, upd in staged:
+                t.rows = [staged_map.get(id(r), r) for r in old_rows if r is not orig]
+                ok, why = self.would_accept(t, upd)
+                if not ok:
+                    raise ModelError("строку не обновить: " + why)
+        finally:
+            t.rows = old_rows
+        for orig, upd in staged:
+            orig.update(upd)
+        self.last_tag = f"UPDATE {len(targets)}"
+        self.last_select_result = None
+
+    def _select(self, c):
+        c.expect("SELECT")
+        select_toks = []
+        paren = 0
+        while not c.eof():
+            if paren == 0 and c.at("FROM", "WHERE", "ORDER", "LIMIT"):
+                break
+            tok = c.next()
+            if tok.kind == "op" and tok.text == "(":
+                paren += 1
+            elif tok.kind == "op" and tok.text == ")":
+                paren = max(0, paren - 1)
+            select_toks.append(tok)
+        if not c.take("FROM"):
+            vals = _parse_select_items(select_toks, {})
+            self.last_select_result = {
+                "columns": [name for name, _ in vals],
+                "data": [[val for _, val in vals]],
+                "row_count": 1,
+            }
+            self.last_tag = "SELECT 1"
+            return
+        qname = self.qualify(c.name())
+        if qname in self.tables:
+            t = self.tables[qname]
+            rows = self.visible_rows(qname, self.current_role) if t.rls_enabled else list(t.rows)
+        elif qname in self.views:
+            self.last_select_result = {
+                "columns": list(self.views[qname]["columns"]) or ["view"],
+                "data": [],
+                "row_count": 0,
+            }
+            _rest(c)
+            self.last_tag = "SELECT 0"
+            return
+        else:
+            raise ModelError("таблицы %s не существует" % qname)
+        if c.at("AS"):
+            c.next(); c.name()
+        elif not c.eof() and c.peek().kind in ("word", "quoted") and not c.at("WHERE", "ORDER", "LIMIT"):
+            c.next()
+        col_names = {col.name for col in t.columns}
+        where_expr = None
+        if c.take("WHERE"):
+            w_toks = []
+            while not c.eof() and not c.at("ORDER", "LIMIT"):
+                w_toks.append(c.next())
+            where_expr = parse_expr(w_toks)
+            for cname in where_expr.columns():
+                if cname not in col_names:
+                    raise ModelError("в таблице %s нет столбца %s" % (qname, cname))
+        order_col = None
+        order_desc = False
+        if c.take("ORDER"):
+            c.expect("BY")
+            order_col = c.name().split(".")[-1]
+            if order_col not in col_names:
+                raise ModelError("в таблице %s нет столбца %s" % (qname, order_col))
+            if c.take("DESC"):
+                order_desc = True
+            else:
+                c.take("ASC")
+        limit = None
+        if c.take("LIMIT"):
+            tok = c.next()
+            if tok.kind != "num":
+                raise ModelError("после LIMIT ожидалось число")
+            limit = int(float(tok.text))
+        filtered = [r for r in rows if where_expr is None or where_expr.evaluate(r) is True]
+        if order_col:
+            filtered.sort(key=lambda r: _sortable(r.get(order_col)), reverse=order_desc)
+        if limit is not None:
+            filtered = filtered[:max(0, limit)]
+        if len(select_toks) == 1 and select_toks[0].kind == "op" and select_toks[0].text == "*":
+            out_cols = [col.name for col in t.columns]
+            data = [[r.get(col) for col in out_cols] for r in filtered]
+        else:
+            parsed_items = [
+                _parse_select_items(select_toks, r, valid_cols=col_names, table_name=qname)
+                for r in (filtered or [{}])
+            ]
+            out_cols = [name for name, _ in parsed_items[0]]
+            data = [[val for _, val in item] for item in parsed_items] if filtered else []
+        self.last_select_result = {"columns": out_cols, "data": data, "row_count": len(data)}
+        self.last_tag = f"SELECT {len(data)}"
+
+    def _show(self, c):
+        c.expect("SHOW")
+        param = c.name().lower()
+        if param == "all":
+            settings_map = dict(self.db_settings.get(self.database, {}))
+            settings_map.setdefault("search_path", _format_search_path(self.search_path, sep=", "))
+            settings_map.setdefault("timezone", "UTC")
+            data = [[k, v] for k, v in sorted(settings_map.items())]
+            self.last_select_result = {"columns": ["name", "setting"], "data": data, "row_count": len(data)}
+        elif param == "search_path":
+            val = _format_search_path(self.search_path, sep=", ")
+            self.last_select_result = {"columns": ["search_path"], "data": [[val]], "row_count": 1}
+        elif param == "timezone":
+            val = self.db_settings.get(self.database, {}).get("timezone", "UTC")
+            self.last_select_result = {"columns": ["TimeZone"], "data": [[val]], "row_count": 1}
+        else:
+            val = self.db_settings.get(self.database, {}).get(param, "")
+            self.last_select_result = {"columns": [param], "data": [[val]], "row_count": 1}
+        self.last_tag = "SHOW"
+
     def would_accept(self, t, row):
         """Приняла бы база такую строку: имитация проверки ограничений."""
         full = self.fill_defaults(t, row)
         for col in t.columns:
-            if col.not_null and full[col.name] is None:
+            val = full[col.name]
+            if col.not_null and val is None:
                 return False, "столбец %s обязателен" % col.name
+            if (col.name in row and col.type in _CHAR_TYPES
+                    and col.length is not None and isinstance(val, str)):
+                measured = len(val) if col.type == "character varying" else len(val.rstrip())
+                if measured > col.length:
+                    return False, (
+                        "значение слишком длинное для типа %s(%d) в столбце %s"
+                        % (col.type, col.length, col.name)
+                    )
         for expr in t.checks:
             if expr.evaluate(full) is False:
                 return False, "нарушено ограничение-проверка"
@@ -1338,6 +2010,127 @@ class Model:
 
 def _norm(v):
     return v.rstrip() if isinstance(v, str) else v
+
+
+def _parse_search_path(toks: Sequence[Tok]) -> List[str]:
+    if not toks:
+        raise ModelError("не задано значение search_path")
+    if len(toks) == 1 and toks[0].kind == "word" and toks[0].up == "DEFAULT":
+        return ["public"]
+    items: List[str] = []
+    cur: List[Tok] = []
+    for t in toks:
+        if t.kind == "op" and t.text == ",":
+            if len(cur) != 1:
+                raise ModelError("некорректный элемент в search_path")
+            items.append(_search_path_token(cur[0]))
+            cur = []
+        else:
+            cur.append(t)
+    if len(cur) != 1:
+        raise ModelError("ожидалась запятая в списке search_path")
+    items.append(_search_path_token(cur[0]))
+    return items
+
+
+def _search_path_token(t: Tok) -> str:
+    if t.kind == "str":
+        return t.text[1:-1].replace("''", "'")
+    if t.kind == "quoted":
+        return t.text
+    if t.kind == "word":
+        return t.text.lower()
+    raise ModelError("недопустимый элемент search_path «%s»" % t.text)
+
+
+def _format_search_path(items: Sequence[str], sep: str = ",") -> str:
+    out = []
+    for item in items:
+        if not item or any(ch in item for ch in (",", " ", "\t", '"')):
+            out.append('"' + item.replace('"', '""') + '"')
+        else:
+            out.append(item)
+    return sep.join(out)
+
+
+def _parse_update_value(toks: Sequence[Tok], col: Column) -> Any:
+    if not toks:
+        raise ModelError("после «=» в UPDATE не указано значение")
+    c = Cursor(toks)
+    neg = False
+    if c.at_op("-"):
+        c.next()
+        neg = True
+        if c.eof() or c.peek().kind != "num":
+            raise ModelError("в UPDATE поддерживаются только литералы, NULL, TRUE, FALSE и DEFAULT")
+    t = c.next()
+    if t.kind == "str":
+        val: Any = t.text[1:-1].replace("''", "'")
+    elif t.kind == "num":
+        num = float(t.text) if "." in t.text else int(t.text)
+        val = -num if neg else num
+    elif t.kind == "word":
+        up = t.up
+        if up == "NULL":
+            val = None
+        elif up in ("TRUE", "FALSE"):
+            val = (up == "TRUE")
+        elif up == "DEFAULT":
+            val = ("<" + (col.default_text or "default") + ">") if col.has_default else None
+        else:
+            raise ModelError("в UPDATE поддерживаются только литералы, NULL, TRUE, FALSE и DEFAULT")
+    else:
+        raise ModelError("непонятное значение «%s» в UPDATE" % t.text)
+    if not c.eof():
+        raise ModelError("неподдерживаемое выражение в UPDATE около «%s»" % c.peek().text)
+    return val
+
+
+def _parse_select_items(
+    toks: Sequence[Tok],
+    row: Dict[str, Any],
+    valid_cols: Optional[Set[str]] = None,
+    table_name: str = "",
+) -> List[Tuple[str, Any]]:
+    if not toks:
+        raise ModelError("пустой список столбцов в SELECT")
+    c = Cursor(toks)
+    out: List[Tuple[str, Any]] = []
+    while not c.eof():
+        expr_toks = []
+        paren = 0
+        while not c.eof():
+            if paren == 0 and c.at_op(","):
+                break
+            tok = c.next()
+            if tok.kind == "op" and tok.text == "(":
+                paren += 1
+            elif tok.kind == "op" and tok.text == ")":
+                paren = max(0, paren - 1)
+            expr_toks.append(tok)
+        ec = Cursor(expr_toks)
+        alias = None
+        if len(expr_toks) >= 2 and expr_toks[-2].kind == "word" and expr_toks[-2].up == "AS":
+            alias = expr_toks[-1].text if expr_toks[-1].kind == "quoted" else expr_toks[-1].text.lower()
+            ec = Cursor(expr_toks[:-2])
+        node = _atom(ec)
+        if not ec.eof():
+            raise ModelError("неподдерживаемое выражение в SELECT около «%s»" % ec.peek().text)
+        if valid_cols is not None:
+            for cname in node.columns():
+                if cname not in valid_cols:
+                    raise ModelError("в таблице %s нет столбца %s" % (table_name, cname))
+        if alias is None:
+            if node.kind == "col":
+                alias = node.name
+            elif node.kind == "func":
+                alias = node.name
+            else:
+                alias = "?column?"
+        out.append((alias, Expr._value(node, row)))
+        if not c.take_op(","):
+            break
+    return out
 
 
 def _name_list(toks):
@@ -1610,9 +2403,11 @@ def probe(model, name, args):
         return model.has_schema_priv(a["grantee"], a["schema"], a["priv"])
 
     if name == "default_privs":
+        target_role = a.get("for_role", model.current_role)
         out = []
         for e in model.default_privs:
-            if e["schema"] == a["schema"]:
+            if (e["schema"] == a["schema"]
+                    and e.get("for_role", model.current_role) == target_role):
                 for p in e["privs"]:
                     out.append([e["objtype"], e["grantee"], p])
         return sorted(out)
@@ -1623,8 +2418,8 @@ def probe(model, name, args):
 
     if name == "policies":
         table = model.qualify(a["table"])
-        return sorted([n, p["cmd"], ",".join(sorted(p["roles"]))]
-                      for n, p in model.policies.items() if p["table"] == table)
+        return sorted([p["name"], p["cmd"], ",".join(sorted(p["roles"]))]
+                      for p in model.policies.values() if p["table"] == table)
 
     if name == "visible_rows":
         rows = model.visible_rows(a["table"], a["role"])
@@ -1802,8 +2597,96 @@ def verify(student_sql, spec):
             matched = (got == item["value"])
 
         if not matched:
-            return False, "Не совпало: %s." % (item.get("title") or item["probe"])
+            return False, _format_probe_mismatch(item, got, item["value"])
     return True, "Проверка пройдена."
+
+
+def _format_probe_mismatch(item: Dict[str, Any], got: Any, expected: Any) -> str:
+    title = item.get("title") or item["probe"]
+    p = item["probe"]
+    args = item.get("args") or {}
+
+    if p == "view_columns":
+        if got is None:
+            detail = "представление не создано"
+        elif got == [] and expected:
+            detail = "список столбцов должен быть явно объявлен в скобках (%s)" % ", ".join(expected)
+        else:
+            detail = "ожидались столбцы [%s], получены [%s]" % (", ".join(expected), ", ".join(got))
+    elif p == "primary_key":
+        if got is None:
+            detail = "таблица не создана"
+        elif sorted(got) == sorted(expected) and got != expected:
+            detail = "ожидался порядок (%s), получен (%s)" % (", ".join(expected), ", ".join(got))
+        else:
+            detail = "ожидался (%s), получен (%s)" % (", ".join(expected), ", ".join(got))
+    elif p == "has_privs" and isinstance(got, list) and isinstance(expected, list):
+        gmap = {row[0]: row[1] for row in got}
+        emap = {row[0]: row[1] for row in expected}
+        missing = [k for k, ev in emap.items() if ev and not gmap.get(k)]
+        extra = [k for k, ev in emap.items() if not ev and gmap.get(k)]
+        parts = []
+        if missing:
+            parts.append("не хватает: " + ", ".join(missing))
+        if extra:
+            parts.append("лишние: " + ", ".join(extra))
+        who = args.get("grantee", "")
+        tbl = args.get("table", "")
+        prefix = f"{who} на {tbl} — " if (who or tbl) else ""
+        detail = prefix + "; ".join(parts) if parts else f"ожидалось {expected}, получено {got}"
+    elif p == "privs_matrix" and isinstance(got, list) and isinstance(expected, list):
+        gmap = {(row[0], row[1]): row[2] for row in got}
+        emap = {(row[0], row[1]): row[2] for row in expected}
+        missing = [f"{g}:{pr}" for (g, pr), ev in emap.items() if ev and not gmap.get((g, pr))]
+        extra = [f"{g}:{pr}" for (g, pr), ev in emap.items() if not ev and gmap.get((g, pr))]
+        parts = []
+        if missing:
+            parts.append("не хватает: " + ", ".join(missing))
+        if extra:
+            parts.append("лишние: " + ", ".join(extra))
+        detail = "; ".join(parts) if parts else f"ожидалось {expected}, получено {got}"
+    elif p == "grantable" and isinstance(got, list) and isinstance(expected, list):
+        gmap = {row[0]: row[1] for row in got}
+        emap = {row[0]: row[1] for row in expected}
+        missing = [k for k, ev in emap.items() if ev and not gmap.get(k)]
+        extra = [k for k, ev in emap.items() if not ev and gmap.get(k)]
+        parts = []
+        if missing:
+            parts.append("не хватает WITH GRANT OPTION: " + ", ".join(missing))
+        if extra:
+            parts.append("лишний WITH GRANT OPTION: " + ", ".join(extra))
+        detail = "; ".join(parts) if parts else f"ожидалось {expected}, получено {got}"
+    elif p in ("schema_privs", "direct_table_grants") and isinstance(got, list) and isinstance(expected, list):
+        gs, es = set(got), set(expected)
+        missing = sorted(es - gs)
+        extra = sorted(gs - es)
+        parts = []
+        if missing:
+            parts.append("не хватает: " + ", ".join(missing))
+        if extra:
+            parts.append("лишние: " + ", ".join(extra))
+        detail = "; ".join(parts) if parts else f"ожидалось {expected}, получено {got}"
+    elif p == "column_grants_all" and isinstance(got, list) and isinstance(expected, list):
+        gs = {tuple(x) for x in got}
+        es = {tuple(x) for x in expected}
+        missing = sorted(es - gs)
+        extra = sorted(gs - es)
+        parts = []
+        if missing:
+            parts.append(f"не хватает: {missing}")
+        if extra:
+            parts.append(f"лишние: {extra}")
+        detail = "; ".join(parts) if parts else f"ожидалось {expected}, получено {got}"
+    elif p == "columns":
+        if got is None:
+            detail = "таблица не создана"
+        else:
+            detail = f"ожидались столбцы {expected}, получены {got}"
+    elif p in ("foreign_keys", "indexes", "policies", "db_settings", "default_privs"):
+        detail = f"ожидалось {expected}, получено {got}"
+    else:
+        detail = f"ожидалось {expected}, получено {got}"
+    return "Не совпало: %s (%s)." % (title, detail)
 
 
 def capture(spec, answer):

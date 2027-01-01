@@ -133,6 +133,7 @@ class UserRepository:
                 user_achievements.c.tech_names,
             )
             .outerjoin(user_achievements, user_achievements.c.user_id == User.user_id)
+            .where(User.is_test_account.is_(False))
             .order_by(User.total_score.desc())
         )
 

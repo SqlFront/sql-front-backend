@@ -24,10 +24,21 @@ from src.schemas.task import (
 from src.utils.schema_inspector import schema_inspector
 from src.utils.analytics import log_user_event
 from src.utils.auth import get_current_user
-from src.utils.sql_executor import SQLExecutor
-from src.utils import catalog_model
+from src.utils.dml_checker import (
+    check_dml_result,
+    check_dml_submission,
+    strip_dml_metadata,
+)
+from src.utils.pg_error_formatter import format_pg_error
+from src.utils.sql_executor import (
+    DriverCacheError,
+    SQLExecutor,
+    SelectStarNotAllowedError,
+)
+from src.utils import catalog_model, pg_ddl_sandbox
 import logging
 import re
+from typing import Optional
 
 logger = logging.getLogger("api.task")
 
@@ -47,21 +58,77 @@ async def _evaluate_achievements(
 
 
 def _reveal_expected(task):
-    """Скрывает реальный ожидаемый результат для модельных задач."""
+    """Скрывает реальный ожидаемый результат для модельных задач и внутренние метаданные DML."""
     payload = task.expected_result
     if isinstance(payload, dict):
         if payload.get("mode") == "model":
+            checklist = [
+                item["title"].strip()
+                for item in payload.get("expect", [])
+                if isinstance(item, dict)
+                and isinstance(item.get("title"), str)
+                and item["title"].strip()
+            ]
+            reveal_clean = re.sub(
+                r"^\s*что\s+проверяется\s*:\s*",
+                "",
+                str(payload.get("reveal", "") or ""),
+                flags=re.IGNORECASE,
+            ).strip()
+            if not checklist and reveal_clean:
+                checklist = [
+                    part.strip().rstrip(".").strip()
+                    for part in reveal_clean.split(";")
+                    if part.strip().rstrip(".").strip()
+                ]
             return {
+                "mode": "model",
+                "checklist": checklist,
                 "columns": ["Что проверяется:"],
-                "data": [[payload.get("reveal", "")]],
-                "row_count": 1,
+                "data": [[item] for item in checklist] if checklist else [[reveal_clean]],
+                "row_count": len(checklist) if checklist else 1,
             }
         elif payload.get("mode") in ("ddl", "plpgsql"):
+            if "columns" in payload and "data" in payload:
+                data = payload.get("data", [])
+                return {
+                    "columns": payload.get("columns", ["Результат"]),
+                    "data": data,
+                    "row_count": len(data),
+                }
+            if payload.get("reveal"):
+                return {
+                    "columns": ["Что проверяется:"],
+                    "data": [[payload.get("reveal", "")]],
+                    "row_count": 1,
+                }
+            test_cases = payload.get("test_cases") or []
+            error_case = next(
+                (c for c in test_cases if isinstance(c, dict) and c.get("expect_error")),
+                None,
+            )
+            if payload.get("expect_error") or error_case is not None:
+                sub = (
+                    error_case.get("expected_error_substring")
+                    if error_case
+                    else payload.get("expected_error_substring")
+                )
+                msg = (
+                    f"Исключение успешно перехвачено: {sub}"
+                    if sub
+                    else "Исключение успешно перехвачено: ..."
+                )
+                return {
+                    "columns": ["Результат"],
+                    "data": [[msg]],
+                    "row_count": 1,
+                }
             return {
                 "columns": payload.get("columns", ["Результат"]),
                 "data": payload.get("data", [["Успешная проверка DDL"]]),
                 "row_count": len(payload.get("data", [1])),
             }
+        return strip_dml_metadata(payload)
     return payload
 
 
@@ -72,9 +139,31 @@ def _reveal_expected(task):
     description="Возвращает актуальный граф таблиц, колонок и связей из системного каталога PostgreSQL для отображения в ER-диаграмме",
     response_model=DatabaseSchemaResponse,
 )
-async def get_database_schema(refresh: bool = False):
+async def get_database_schema(
+    refresh: bool = False,
+    mission_id: Optional[int] = None,
+    task_id: Optional[int] = None,
+    db: AsyncSession = Depends(get_db),
+):
     try:
-        return await schema_inspector.get_schema(refresh=refresh)
+        if mission_id in (3, 4) and task_id is not None:
+            task = await TaskRepository(db).get_task_info(mission_id, task_id)
+            setup_statements = (
+                list((task.expected_result or {}).get("setup") or [])
+                if task and isinstance(task.expected_result, dict)
+                else []
+            )
+            return await schema_inspector.get_schema(
+                refresh=refresh,
+                mission_id=mission_id,
+                task_id=task_id,
+                setup_statements=setup_statements,
+            )
+        return await schema_inspector.get_schema(
+            refresh=refresh,
+            mission_id=mission_id,
+            task_id=task_id,
+        )
     except Exception as e:
         logger.error(f"Error fetching database schema: {e}")
         raise HTTPException(status_code=500, detail="Не удалось получить схему базы данных")
@@ -142,6 +231,16 @@ async def get_task_info(
                 difficulty = d
                 break
 
+    base_points = (
+        settings.TASK_POINTS[mission_id]
+        if 0 <= mission_id < len(settings.TASK_POINTS)
+        else 0
+    )
+    clue_cost = 0 if (is_solved or bool(has_clue1)) else int(base_points * 0.1)
+    expected_result_cost = (
+        0 if (is_solved or bool(has_clue2)) else int(base_points * 0.2)
+    )
+
     return {
         "task_id": task.task_id,
         "mission_id": task.mission_id,
@@ -156,6 +255,8 @@ async def get_task_info(
         "next": {"mission_id": next_mission_id, "task_id": next_task_id},
         "difficulty": difficulty,
         "user_solution": user_solution,
+        "clue_cost": clue_cost,
+        "expected_result_cost": expected_result_cost,
     }
 
 
@@ -292,7 +393,7 @@ async def run_sql_query(
         tags = task.tags or []
         is_ddl = (
             mission_id == 3
-            or exp_res.get("mode") in ("model", "ddl")
+            or exp_res.get("mode") in ("model", "ddl", "plpgsql")
             or "ddl" in tags
         )
 
@@ -305,31 +406,81 @@ async def run_sql_query(
                     )
 
             if exp_res.get("mode") == "model":
-                model = catalog_model.Model(exp_res.get("database", "quest_sandbox"))
+                if settings.DDL_SANDBOX_BACKEND == "pg_sandbox":
+                    try:
+                        res = await pg_ddl_sandbox.run_ddl(sql_query, exp_res)
+                        if (
+                            isinstance(res, dict)
+                            and res.get("columns") == ["Статус операции"]
+                            and "is_status" not in res
+                        ):
+                            res = {**res, "is_status": True}
+                        return res
+                    except pg_ddl_sandbox.SandboxUnavailableError as exc:
+                        logger.warning(
+                            "PG DDL sandbox unavailable, falling back to catalog_model: %s",
+                            exc,
+                        )
+                model = catalog_model.Model(
+                    exp_res.get("database", "quest_sandbox"),
+                    allow_dml_inspection=True,
+                )
                 try:
                     for stmt in exp_res.get("setup", []):
                         model.execute(stmt)
-                    model.execute(sql_query)
+                    stmts = catalog_model.split_statements(sql_query)
+                    if not stmts:
+                        raise HTTPException(status_code=400, detail="Пустой запрос")
+                    executed_tags = []
+                    last_select_result = None
+                    last_was_select = False
+                    for stmt in stmts:
+                        model.last_select_result = None
+                        model.last_tag = ""
+                        model.execute_one(stmt)
+                        last_was_select = model.last_select_result is not None
+                        if last_was_select:
+                            last_select_result = model.last_select_result
+                        executed_tags.append(
+                            model.last_tag or SQLExecutor._extract_operation_type(stmt)
+                        )
                 except catalog_model.ModelError as exc:
                     raise HTTPException(
                         status_code=400, detail=f"Ошибка выполнения: {str(exc)}"
                     )
-                op_type = SQLExecutor._extract_operation_type(sql_query)
+                if last_was_select and last_select_result is not None:
+                    return last_select_result
+                if len(executed_tags) == 1:
+                    return {
+                        "columns": ["Статус операции"],
+                        "data": [
+                            [
+                                f"Команда успешно выполнена: {executed_tags[0]} (симуляция завершена успешно)"
+                            ]
+                        ],
+                        "row_count": 1,
+                        "is_status": True,
+                    }
                 return {
                     "columns": ["Статус операции"],
                     "data": [
-                        [
-                            f"Команда успешно выполнена: {op_type} (симуляция завершена успешно)"
-                        ]
+                        [f"Команда {idx} выполнена: {tag} (симуляция завершена успешно)"]
+                        for idx, tag in enumerate(executed_tags, 1)
                     ],
-                    "row_count": 1,
+                    "row_count": len(executed_tags),
+                    "is_status": True,
                 }
             elif exp_res.get("mode") in ("ddl", "plpgsql"):
+                test_cases = exp_res.get("test_cases")
                 test_query = exp_res.get("test_query", "")
                 expect_error = exp_res.get("expect_error", False)
-                if test_query:
+                if test_cases or test_query:
                     return await sql_executor.simulate_ddl(
-                        sql_query, test_query, expect_error=expect_error
+                        sql_query,
+                        test_query,
+                        expect_error=expect_error,
+                        test_cases=test_cases,
+                        preview_user_queries=True,
                     )
                 return await sql_executor.execute_sql(
                     sql_query, allow_ddl_simulation=True
@@ -340,10 +491,11 @@ async def run_sql_query(
                 )
 
         return await sql_executor.execute_sql(request.sql_query, allow_star=True)
-    except HTTPException as e:
-        raise HTTPException(status_code=400, detail=f"Runtime error: {str(e.detail)}")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Unexpected error in run_sql_query")
+        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера")
 
 
 @router.post(
@@ -374,42 +526,152 @@ async def submit_sql_query(
     user_result = {}
     try:
         if expected_result.get("mode") == "model":
-            is_correct, hint = catalog_model.verify(request.sql_query, expected_result)
+            if settings.DDL_SANDBOX_BACKEND == "pg_sandbox":
+                try:
+                    is_correct, hint = await pg_ddl_sandbox.verify_ddl(
+                        request.sql_query,
+                        expected_result,
+                        correct_query=getattr(task, "correct_query", None),
+                    )
+                except pg_ddl_sandbox.SandboxUnavailableError as exc:
+                    logger.warning(
+                        "PG DDL sandbox unavailable, falling back to catalog_model: %s",
+                        exc,
+                    )
+                    is_correct, hint = catalog_model.verify(
+                        request.sql_query, expected_result
+                    )
+            else:
+                is_correct, hint = catalog_model.verify(
+                    request.sql_query, expected_result
+                )
             user_result = {
                 "columns": ["Статус операции"],
                 "data": [[hint if hint else "Решение успешно проверено"]],
                 "row_count": 1,
+                "is_status": True,
             }
         elif expected_result.get("mode") in ("ddl", "plpgsql"):
+            test_cases = expected_result.get("test_cases")
             test_query = expected_result.get("test_query", "")
             expect_error = expected_result.get("expect_error", False)
-            user_result = await sql_executor.simulate_ddl(
-                request.sql_query, test_query, expect_error=expect_error
-            )
-            if expect_error:
-                is_correct = user_result.get("error_caught", False)
-                hint = "Триггер успешно заблокировал некорректную операцию" if is_correct else "Операция не была заблокирована триггером"
+            if test_cases:
+                user_result = await sql_executor.simulate_ddl(
+                    request.sql_query,
+                    test_query,
+                    expect_error=expect_error,
+                    test_cases=test_cases,
+                    preview_user_queries=False,
+                )
+                is_correct = bool(user_result.get("all_cases_passed", False))
+                if is_correct and user_result.get("error_caught"):
+                    hint = "Триггер успешно заблокировал некорректную операцию"
+                elif not is_correct:
+                    hint = "Решение не прошло проверку всех тестовых сценариев"
             else:
-                user_data = user_result.get("data", [])
-                expected_data = expected_result.get("data", [])
-                try:
-                    is_correct = sorted(user_data) == sorted(expected_data)
-                except TypeError:
-                    is_correct = user_data == expected_data
+                user_result = await sql_executor.simulate_ddl(
+                    request.sql_query, test_query, expect_error=expect_error
+                )
+                if expect_error:
+                    is_correct = user_result.get("error_caught", False)
+                    hint = "Триггер успешно заблокировал некорректную операцию" if is_correct else "Операция не была заблокирована триггером"
+                else:
+                    user_data = user_result.get("data", [])
+                    expected_data = expected_result.get("data", [])
+                    try:
+                        is_correct = sorted(user_data) == sorted(expected_data)
+                    except TypeError:
+                        is_correct = user_data == expected_data
         else:
             user_result = await sql_executor.execute_sql(request.sql_query)
-            user_data = user_result.get("data", [])
-            expected_data = expected_result.get("data", [])
-            try:
-                is_correct = sorted(user_data) == sorted(expected_data)
-            except TypeError:
-                is_correct = user_data == expected_data
+            check = check_dml_submission(
+                sql_query=request.sql_query,
+                user_result=user_result,
+                expected_result=expected_result,
+            )
+            is_correct = check.is_correct
+            hint = check.hint
+            correct_query = getattr(task, "correct_query", None)
+            if (
+                is_correct
+                and isinstance(correct_query, str)
+                and correct_query.strip()
+                and await sql_executor.has_schema("game_hidden")
+            ):
+                try:
+                    hidden_expected = await sql_executor.execute_reference_sql(
+                        correct_query, schema="game_hidden"
+                    )
+                except Exception:
+                    logger.exception(
+                        "Reference query execution failed on game_hidden for task %s.%s",
+                        mission_id,
+                        task_id,
+                    )
+                    hidden_expected = None
+
+                if hidden_expected is not None:
+                    hidden_check_spec = {
+                        key: value
+                        for key, value in expected_result.items()
+                        if key not in ("columns", "data", "row_count", "tie_group_sizes")
+                    }
+                    hidden_check_spec.update(
+                        {
+                            "columns": hidden_expected.get("columns", []),
+                            "data": hidden_expected.get("data", []),
+                            "row_count": hidden_expected.get("row_count", 0),
+                        }
+                    )
+                    try:
+                        hidden_user = await sql_executor.execute_sql(
+                            request.sql_query, schema="game_hidden"
+                        )
+                    except SelectStarNotAllowedError:
+                        raise
+                    except HTTPException as hidden_exc:
+                        logger.warning(
+                            "User query failed on game_hidden for task %s.%s: %s",
+                            mission_id,
+                            task_id,
+                            hidden_exc.detail,
+                        )
+                        is_correct = False
+                        hint = (
+                            "Запрос не прошёл проверку на скрытом наборе данных "
+                            "(проверьте граничные случаи, NULL и деление на ноль)"
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Unexpected error executing user query on game_hidden for task %s.%s",
+                            mission_id,
+                            task_id,
+                        )
+                        is_correct = False
+                        hint = (
+                            "Запрос не прошёл проверку на скрытом наборе данных "
+                            "(проверьте граничные случаи, NULL и деление на ноль)"
+                        )
+                    else:
+                        hidden_check = check_dml_result(
+                            user_result=hidden_user,
+                            expected_result=hidden_check_spec,
+                            hide_expected_values=True,
+                        )
+                        if not hidden_check.is_correct:
+                            is_correct = False
+                            hint = hidden_check.hint
+    except SelectStarNotAllowedError:
+        raise
+    except DriverCacheError:
+        raise
     except HTTPException as e:
         is_correct = False
         hint = str(e.detail)
     except Exception as e:
+        logger.exception("Unexpected error during submit_sql_query execution")
         is_correct = False
-        hint = f"Ошибка выполнения запроса: {str(e)}"
+        hint = format_pg_error(e, logger=logger)
     try:
         if is_correct:
             result = await repo.check_and_reward_task(
@@ -446,6 +708,8 @@ async def submit_sql_query(
             "is_correct": is_correct,
             "columns": user_result.get("columns", []),
             "data": user_result.get("data", []),
+            "display_data": user_result.get("display_data"),
+            "is_status": bool(user_result.get("is_status", False)),
             "hint": hint,
         }
 

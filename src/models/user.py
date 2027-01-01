@@ -1,4 +1,4 @@
-from sqlalchemy import Column, ForeignKey, Identity, Integer, String
+from sqlalchemy import Boolean, Column, ForeignKey, Identity, Integer, String, text
 from sqlalchemy.orm import relationship
 
 from database import Base
@@ -15,6 +15,9 @@ class User(Base):
     fullname = Column(String, nullable=True)
     group = Column(String, nullable=True)
     total_score = Column(Integer, default=0)
+    is_test_account = Column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
 
     password_rel = relationship(
         "PasswordHash",

@@ -1,7 +1,10 @@
+import inspect
 import logging
 import re
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
@@ -11,17 +14,19 @@ from src.models.user import User
 from src.repositories.achievement import AchievementRepository
 from src.repositories.quest import QuestRepository
 from src.schemas.quest import (
+    QuestClueResponse,
+    QuestHistoryResponse,
     QuestProgressResponse,
     QuestRunRequest,
     QuestSubmitRequest,
     QuestSubmitResponse,
-    SQLResponse,
     QuestsListResponse,
+    SQLResponse,
 )
 from src.utils.auth import get_current_user
-from src.utils.sql_executor import SQLExecutor
 from src.utils.quest_loader import QuestLoader
 from src.utils.scoring_service import ScoringService
+from src.utils.sql_executor import SQLExecutor
 
 logger = logging.getLogger("api.quests")
 
@@ -73,6 +78,56 @@ def _extract_update_value(sql_query: str) -> str:
     return ""
 
 
+def _sanitize_expected_result(exp_res: Optional[dict]) -> Optional[dict]:
+    """Удаляет служебные флаги проверки (например, order_required) перед отправкой на клиент."""
+    if not isinstance(exp_res, dict):
+        return None
+    if "columns" in exp_res and "data" in exp_res:
+        data = exp_res.get("data", [])
+        return {
+            "columns": list(exp_res.get("columns", [])),
+            "data": data,
+            "row_count": exp_res.get("row_count", len(data)),
+        }
+    if exp_res.get("query_type") == "UPDATE":
+        return {
+            "query_type": "UPDATE",
+            "target_table": exp_res.get("target_table"),
+            "target_column": exp_res.get("target_column"),
+        }
+    return None
+
+
+def _rows_match_unordered(user_data: list, expected_data: list) -> bool:
+    try:
+        return sorted(user_data) == sorted(expected_data)
+    except TypeError:
+        return user_data == expected_data
+
+
+def _build_select_mismatch_hint(
+    user_result: dict, expected: dict, order_required: bool
+) -> str:
+    user_cols = user_result.get("columns", [])
+    expected_cols = expected.get("columns", [])
+    user_data = user_result.get("data", [])
+    expected_data = expected.get("data", [])
+
+    if expected_cols and len(user_cols) != len(expected_cols):
+        return (
+            f"Неверное количество столбцов: получено {len(user_cols)}, "
+            f"ожидалось {len(expected_cols)}."
+        )
+    if len(user_data) != len(expected_data):
+        return (
+            f"Неверное количество строк: получено {len(user_data)}, "
+            f"ожидалось {len(expected_data)}."
+        )
+    if order_required and _rows_match_unordered(user_data, expected_data):
+        return "Данные верны, но нарушен порядок строк. Проверьте ORDER BY."
+    return "Данные не совпадают с ожидаемым результатом. Проверьте условия WHERE и состав столбцов."
+
+
 @router.get(
     "",
     summary="Получение списка всех квестов",
@@ -85,14 +140,38 @@ async def get_all_quests(
     all_quests = QuestLoader.get_all_quests()
 
     completed_quests = await repo.get_user_completed_quests(current_user.user_id)
+    progress_map = await repo.get_user_quests_progress(current_user.user_id)
+    solved_counts = await repo.get_solved_counts_by_quest(current_user.user_id)
 
     quests_response = []
     for q in all_quests:
+        qid = q["id"]
+        quest_meta = QuestLoader.get_quest(qid)
+        total_scenes = len(quest_meta.get("scenes", {}))
+        is_completed = qid in completed_quests
+        progress = progress_map.get(qid)
+        is_started = progress is not None
+        current_scene_id = progress.current_scene_id if progress is not None else None
+        completed_scenes = int(solved_counts.get(qid, 0))
+        if is_completed:
+            percent_completed = 100
+        elif total_scenes > 0:
+            percent_completed = round(
+                (min(completed_scenes, total_scenes) / total_scenes) * 100
+            )
+        else:
+            percent_completed = 0
+
         quests_response.append({
-            "id": q["id"],
+            "id": qid,
             "title": q["title"],
             "description": q["description"],
-            "is_completed": q["id"] in completed_quests
+            "is_completed": is_completed,
+            "is_started": is_started,
+            "current_scene_id": current_scene_id,
+            "completed_scenes": completed_scenes,
+            "total_scenes": total_scenes,
+            "percent_completed": percent_completed,
         })
 
     return {"quests": quests_response}
@@ -101,7 +180,7 @@ async def get_all_quests(
 @router.get(
     "/{quest_id}/progress",
     summary="Инициализация или продолжение квеста",
-    response_model=dict,
+    response_model=QuestProgressResponse,
 )
 async def get_quest_progress(
     quest_id: str,
@@ -119,12 +198,15 @@ async def get_quest_progress(
         else:
             raise e
 
-    # Вычисление прогресса
     quest_meta = QuestLoader.get_quest(quest_id)
     total_scenes = len(quest_meta.get("scenes", {}))
-    # В идеале нужно считать пройденные, но пока так:
     history = await repo.get_history(current_user.user_id, quest_id)
-    percent = round((len(history) / total_scenes) * 100) if total_scenes > 0 else 0
+    completed_scenes = len({h.scene_id for h in history})
+    percent = (
+        round((min(completed_scenes, total_scenes) / total_scenes) * 100)
+        if total_scenes > 0
+        else 0
+    )
 
     return {
         "scene_id": scene_data["scene_id"],
@@ -132,14 +214,46 @@ async def get_quest_progress(
         "task": scene_data["task"],
         "has_clue": scene_data["has_clue"],
         "total_scenes": total_scenes,
-        "completed_scenes": len(history),
-        "percent_completed": percent
+        "completed_scenes": completed_scenes,
+        "percent_completed": percent,
     }
+
+
+@router.get(
+    "/{quest_id}/scenes/{scene_id}/clue",
+    summary="Получение бесплатной подсказки для текущей или решённой сцены квеста",
+    response_model=QuestClueResponse,
+)
+async def get_quest_scene_clue(
+    quest_id: str,
+    scene_id: str,
+    current_user: User = Depends(get_current_user),
+    repo: QuestRepository = Depends(get_quest_repository),
+):
+    current_scene = await repo.get_user_current_scene(current_user.user_id, quest_id)
+    if current_scene["scene_id"] != scene_id:
+        already_solved = await repo.is_task_solved(
+            current_user.user_id, quest_id, scene_id
+        )
+        if not already_solved:
+            raise HTTPException(
+                status_code=403, detail="Подсказка недоступна для этой сцены"
+            )
+
+    scene_data = QuestLoader.get_scene(quest_id, scene_id)
+    clue = scene_data.get("clue")
+    if not scene_data.get("has_clue") or not clue:
+        raise HTTPException(
+            status_code=404, detail="Подсказка для этой сцены не найдена"
+        )
+
+    return {"scene_id": scene_id, "clue": clue}
 
 
 @router.get(
     "/{quest_id}/history",
     summary="Получение истории решений квеста",
+    response_model=QuestHistoryResponse,
 )
 async def get_quest_history(
     quest_id: str,
@@ -149,10 +263,21 @@ async def get_quest_history(
     history = await repo.get_history(current_user.user_id, quest_id)
     result = []
     for h in history:
+        try:
+            scene_data = QuestLoader.get_scene(quest_id, h.scene_id)
+        except HTTPException:
+            scene_data = {}
+
         result.append({
             "scene_id": h.scene_id,
             "user_query": h.user_query,
-            "created_at": h.created_at
+            "created_at": h.created_at,
+            "legend": scene_data.get("legend"),
+            "task": scene_data.get("task"),
+            "is_branching": bool(scene_data.get("is_branching", False)),
+            "expected_result": _sanitize_expected_result(
+                scene_data.get("expected_result")
+            ),
         })
     return {"history": result}
 
@@ -186,20 +311,19 @@ async def run_quest_sql(
                 allowed_tables=[target_table] if target_table else None,
             )
         return await sql_executor.execute_sql(cleaned_query, allow_star=True)
-    except HTTPException as e:
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Unexpected error in run_quest_sql")
         raise HTTPException(
-            status_code=400, detail=f"Ошибка выполнения: {str(e.detail)}"
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=500, detail=f"Внутренняя ошибка сервера: {str(e)}"
+            status_code=500, detail="Внутренняя ошибка сервера"
         )
 
 
 @router.post(
     "/{quest_id}/submit",
     summary="Отправка решения квеста на проверку",
-    response_model=dict,
+    response_model=QuestSubmitResponse,
 )
 async def submit_quest_solution(
     quest_id: str,
@@ -211,12 +335,18 @@ async def submit_quest_solution(
 ):
     scene = await repo.get_user_current_scene(current_user.user_id, quest_id)
     scene_id = scene["scene_id"]
-    
+    if scene_id != request.scene_id:
+        raise HTTPException(status_code=400, detail="Неверная сцена для отправки")
+
     already_solved = await repo.is_task_solved(current_user.user_id, quest_id, scene_id)
 
     cleaned_query = sanitize_quest_query(request.sql_query)
     user_answer_value = ""
     is_correct = False
+    message: Optional[str] = None
+    hint: Optional[str] = None
+    execution_result: Optional[dict] = None
+    expected_result_payload: Optional[dict] = None
 
     try:
         exp_res = scene.get("expected_result") or {}
@@ -224,7 +354,6 @@ async def submit_quest_solution(
             user_answer_value = _extract_update_value(cleaned_query)
             target_table = exp_res.get("target_table")
             if target_table:
-                # Check safely via transaction rollback
                 await sql_executor.simulate_update(
                     cleaned_query, allowed_tables=[target_table]
                 )
@@ -233,6 +362,14 @@ async def submit_quest_solution(
                 user_answer_value in branches
                 or str(user_answer_value) in [str(k) for k in branches.keys()]
             )
+            if is_correct:
+                message = "Выбор принят!"
+            else:
+                valid = ", ".join(str(k) for k in branches.keys())
+                hint = (
+                    f"Указано недопустимое значение ветки: {user_answer_value or 'не задано'}. "
+                    f"Допустимые варианты: {valid}."
+                )
         elif exp_res.get("query_type") == "UPDATE":
             user_answer_value = _extract_update_value(cleaned_query)
             target_table = exp_res.get("target_table")
@@ -252,36 +389,68 @@ async def submit_quest_solution(
                 target_column = exp_res.get("target_column")
                 if target_column and target_column.lower() not in cleaned_query.lower():
                     is_correct = False
+                    hint = f"Запрос должен изменять столбец {target_column}."
 
-                for i in range(1, 5):
-                    req_col = exp_res.get(f"required_where_column_{i}")
-                    if req_col and req_col.lower() not in cleaned_query.lower():
-                        is_correct = False
-                        break
-                    req_val = exp_res.get(f"required_where_value_{i}")
-                    if req_val and str(req_val).lower() not in cleaned_query.lower():
-                        is_correct = False
-                        break
-                    req_cond = exp_res.get(f"required_where_condition_{i}")
-                    if req_cond:
-                        cond_tokens = req_cond.lower().split()
-                        if not all(tok in cleaned_query.lower() for tok in cond_tokens):
+                if is_correct:
+                    for i in range(1, 5):
+                        req_col = exp_res.get(f"required_where_column_{i}")
+                        if req_col and req_col.lower() not in cleaned_query.lower():
                             is_correct = False
+                            hint = "Не задано обязательное условие фильтрации в WHERE."
                             break
+                        req_val = exp_res.get(f"required_where_value_{i}")
+                        if req_val and str(req_val).lower() not in cleaned_query.lower():
+                            is_correct = False
+                            hint = "Не задано обязательное условие фильтрации в WHERE."
+                            break
+                        req_cond = exp_res.get(f"required_where_condition_{i}")
+                        if req_cond:
+                            cond_tokens = req_cond.lower().split()
+                            if not all(tok in cleaned_query.lower() for tok in cond_tokens):
+                                is_correct = False
+                                hint = "Не задано обязательное условие фильтрации в WHERE."
+                                break
+
+                if is_correct:
+                    message = "Решение принято!"
+            else:
+                hint = "Затронуто 0 строк. Проверьте условие WHERE."
         else:
             if scene.get("expected_result"):
                 user_result = await sql_executor.execute_sql(cleaned_query, allow_star=True)
+                execution_result = {
+                    "columns": list(user_result.get("columns", [])),
+                    "data": user_result.get("data", []),
+                    "row_count": user_result.get(
+                        "row_count", len(user_result.get("data", []))
+                    ),
+                }
                 expected = scene["expected_result"]
-                user_data = user_result.get("data", [])
+                user_data = execution_result["data"]
                 expected_data = expected.get("data", [])
-                try:
-                    is_correct = sorted(user_data) == sorted(expected_data)
-                except TypeError:
+                order_required = bool(expected.get("order_required", False))
+                if order_required:
                     is_correct = user_data == expected_data
+                else:
+                    is_correct = _rows_match_unordered(user_data, expected_data)
+
+                if is_correct:
+                    message = "Решение принято!"
+                    expected_result_payload = _sanitize_expected_result(expected)
+                else:
+                    hint = _build_select_mismatch_hint(
+                        execution_result, expected, order_required
+                    )
             else:
                 is_correct = True
-    except (HTTPException, Exception):
+                message = "Сцена пройдена!"
+    except HTTPException as e:
         is_correct = False
+        hint = str(e.detail)
+    except Exception:
+        logger.exception("Unexpected error evaluating quest submission")
+        is_correct = False
+        hint = "Ошибка выполнения SQL-запроса"
 
     is_quest_completed = False
     scoring_service = ScoringService(db)
@@ -298,22 +467,30 @@ async def submit_quest_solution(
                 await repo.mark_task_solved(current_user.user_id, quest_id, scene_id, cleaned_query)
                 await scoring_service.add_points(current_user.user_id, 100)
             is_quest_completed = result.get("status") == "completed"
-            
-            # Log event
+
             from src.models.user_event import UserEvent
-            event = UserEvent(user_id=current_user.user_id, event_type="quest_task_solved", payload={"quest_id": quest_id, "scene_id": scene_id, "is_correct": True})
+            event = UserEvent(
+                user_id=current_user.user_id,
+                event_type="quest_task_solved",
+                payload={"quest_id": quest_id, "scene_id": scene_id, "is_correct": True},
+            )
             db.add(event)
         else:
             if not already_solved:
                 await scoring_service.deduct_points(current_user.user_id, 10)
             from src.models.user_event import UserEvent
-            event = UserEvent(user_id=current_user.user_id, event_type="quest_task_failed", payload={"quest_id": quest_id, "scene_id": scene_id, "is_correct": False})
+            event = UserEvent(
+                user_id=current_user.user_id,
+                event_type="quest_task_failed",
+                payload={"quest_id": quest_id, "scene_id": scene_id, "is_correct": False},
+            )
             db.add(event)
-        
+
         await db.commit()
-    except Exception as e:
+    except Exception:
         await db.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Unexpected error in submit_quest_solution")
+        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера")
 
     awarded_achievements = []
     if is_correct:
@@ -324,6 +501,19 @@ async def submit_quest_solution(
             await db.rollback()
             awarded_achievements = []
 
+    current_points: Optional[int] = getattr(current_user, "total_score", None)
+    try:
+        score_result = await db.execute(
+            select(User.total_score).where(User.user_id == current_user.user_id)
+        )
+        fetched_score = score_result.scalar() if score_result is not None else None
+        if inspect.iscoroutine(fetched_score):
+            fetched_score.close()
+        elif isinstance(fetched_score, int) and not isinstance(fetched_score, bool):
+            current_points = fetched_score
+    except Exception:
+        logger.debug("Could not refresh current_points from db", exc_info=True)
+
     return {
         "is_correct": is_correct,
         "points": {
@@ -332,6 +522,11 @@ async def submit_quest_solution(
         },
         "is_quest_completed": is_quest_completed,
         "awarded_achievements": awarded_achievements,
+        "message": message,
+        "hint": hint,
+        "execution_result": execution_result,
+        "current_points": current_points,
+        "expected_result": expected_result_payload,
     }
 
 

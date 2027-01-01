@@ -7,7 +7,7 @@ from datetime import datetime
 from src.models.task import Task, TaskSolved
 from src.schemas.task import TaskInfo, TaskWithStatusResponse, SQLRequest
 from src.repositories.task import TaskRepository
-from src.api.task import get_task_info, submit_sql_query
+from src.api.task import _reveal_expected, get_task_info, submit_sql_query
 
 
 class TestTaskModelAndSchemas(unittest.TestCase):
@@ -398,3 +398,138 @@ class TestTaskApiSolutionPersistence(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(result["is_correct"])
         mock_repo.add_solved_task.assert_not_called()
+
+    @patch("src.api.task.log_user_event", new_callable=AsyncMock)
+    @patch("src.api.task.TaskRepository")
+    async def test_get_task_info_clue_and_expected_result_costs(
+        self, mock_repo_class, mock_log
+    ):
+        mock_repo = MagicMock()
+        mock_repo_class.return_value = mock_repo
+        mock_repo.session = MagicMock()
+        mock_repo.find_prev_task_data = AsyncMock(return_value=(1, 1))
+        mock_repo.find_next_task_data = AsyncMock(return_value=(1, 3))
+        current_user = SimpleNamespace(user_id=42, total_score=500)
+
+        def _clue_res(val):
+            m = MagicMock()
+            m.scalar_one_or_none.return_value = val
+            return m
+
+        # Unsolved, neither clue purchased (mission 1 -> 300 pts => 30 / 60)
+        fake_task_m1 = SimpleNamespace(
+            task_id=2, mission_id=1, task_global_id=51, title="T", description="D",
+            tags=["medium"], clue="c", expected_result={"columns": ["a"], "data": [[1]], "row_count": 1},
+        )
+        mock_repo.get_task_info_with_status = AsyncMock(return_value=(fake_task_m1, False, None))
+        mock_repo.session.execute = AsyncMock(side_effect=[_clue_res(None), _clue_res(None)])
+        res = await get_task_info(1, 2, current_user=current_user, db=AsyncMock())
+        self.assertEqual(res["clue_cost"], 30)
+        self.assertEqual(res["expected_result_cost"], 60)
+
+        # Already purchased clue1 only -> clue_cost=0, expected_result_cost=60
+        mock_repo.session.execute = AsyncMock(side_effect=[_clue_res(1), _clue_res(None)])
+        res = await get_task_info(1, 2, current_user=current_user, db=AsyncMock())
+        self.assertEqual(res["clue_cost"], 0)
+        self.assertEqual(res["expected_result_cost"], 60)
+
+        # Already purchased clue2 only -> clue_cost=30, expected_result_cost=0
+        mock_repo.session.execute = AsyncMock(side_effect=[_clue_res(None), _clue_res(2)])
+        res = await get_task_info(1, 2, current_user=current_user, db=AsyncMock())
+        self.assertEqual(res["clue_cost"], 30)
+        self.assertEqual(res["expected_result_cost"], 0)
+
+        # Solved task -> both costs 0 even without purchased clues
+        mock_repo.get_task_info_with_status = AsyncMock(return_value=(fake_task_m1, True, "SELECT 1"))
+        mock_repo.session.execute = AsyncMock(side_effect=[_clue_res(None), _clue_res(None)])
+        res = await get_task_info(1, 2, current_user=current_user, db=AsyncMock())
+        self.assertEqual(res["clue_cost"], 0)
+        self.assertEqual(res["expected_result_cost"], 0)
+
+        # Out-of-range mission_id -> safe 0 / 0
+        fake_task_oor = SimpleNamespace(
+            task_id=1, mission_id=99, task_global_id=999, title="T", description="D",
+            tags=[], clue="c", expected_result={"columns": ["a"], "data": [[1]], "row_count": 1},
+        )
+        mock_repo.get_task_info_with_status = AsyncMock(return_value=(fake_task_oor, False, None))
+        mock_repo.session.execute = AsyncMock(side_effect=[_clue_res(None), _clue_res(None)])
+        res = await get_task_info(99, 1, current_user=current_user, db=AsyncMock())
+        self.assertEqual(res["clue_cost"], 0)
+        self.assertEqual(res["expected_result_cost"], 0)
+
+    def test_reveal_expected_model_checklist_and_preserves_other_modes(self):
+        # 1. From expect[*].title (ignores items without title)
+        model_expect = SimpleNamespace(
+            expected_result={
+                "mode": "model",
+                "expect": [
+                    {"title": "таблица podpolye.depots создана"},
+                    {"probe": "skip_me"},
+                    {"title": "первичный ключ depot_id"},
+                ],
+                "reveal": "Что проверяется: устаревший текст.",
+            }
+        )
+        self.assertEqual(
+            _reveal_expected(model_expect),
+            {
+                "mode": "model",
+                "checklist": ["таблица podpolye.depots создана", "первичный ключ depot_id"],
+                "columns": ["Что проверяется:"],
+                "data": [["таблица podpolye.depots создана"], ["первичный ключ depot_id"]],
+                "row_count": 2,
+            },
+        )
+
+        # 2. Fallback from reveal (strips leading "Что проверяется:" case-insensitively and trailing ".")
+        model_fallback = SimpleNamespace(
+            expected_result={
+                "mode": "model",
+                "reveal": "что проверяется: права USAGE на схему; права SELECT на depots.",
+            }
+        )
+        self.assertEqual(
+            _reveal_expected(model_fallback),
+            {
+                "mode": "model",
+                "checklist": ["права USAGE на схему", "права SELECT на depots"],
+                "columns": ["Что проверяется:"],
+                "data": [["права USAGE на схему"], ["права SELECT на depots"]],
+                "row_count": 2,
+            },
+        )
+
+        # 3. Empty reveal
+        model_empty = SimpleNamespace(expected_result={"mode": "model", "reveal": ""})
+        self.assertEqual(
+            _reveal_expected(model_empty),
+            {
+                "mode": "model",
+                "checklist": [],
+                "columns": ["Что проверяется:"],
+                "data": [[""]],
+                "row_count": 1,
+            },
+        )
+
+        # 4. Preserves ddl / plpgsql and DML metadata stripping
+        ddl_task = SimpleNamespace(
+            expected_result={"mode": "ddl", "columns": ["res"], "data": [[42]]}
+        )
+        self.assertEqual(
+            _reveal_expected(ddl_task),
+            {"columns": ["res"], "data": [[42]], "row_count": 1},
+        )
+        dml_task = SimpleNamespace(
+            expected_result={
+                "columns": ["id"],
+                "data": [[1]],
+                "row_count": 1,
+                "order_required": True,
+                "required_constructs": ["cte"],
+            }
+        )
+        self.assertEqual(
+            _reveal_expected(dml_task),
+            {"columns": ["id"], "data": [[1]], "row_count": 1},
+        )

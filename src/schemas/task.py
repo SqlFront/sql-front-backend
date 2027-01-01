@@ -59,10 +59,22 @@ class TaskSolvedCreate(BaseModel):
     task_global_id: int
 
 
+class SQLQueryOutput(BaseModel):
+    columns: List[str]
+    data: List[List[Any]]
+    row_count: int
+    display_data: Optional[List[List[Optional[str]]]] = None
+    is_status: bool = False
+
+
 class SQLResponse(BaseModel):
     columns: List[str]
     data: List[List[Any]]
     row_count: int
+    display_data: Optional[List[List[Optional[str]]]] = None
+    is_status: bool = False
+    user_output: Optional[SQLQueryOutput] = None
+    test_output: Optional[SQLQueryOutput] = None
 
 
 class SQLRequest(BaseModel):
@@ -110,6 +122,8 @@ class TaskWithStatusResponse(BaseModel):
     previous: dict
     next: dict
     difficulty: Optional[str] = None
+    clue_cost: int = 0
+    expected_result_cost: int = 0
 
 
 
@@ -125,11 +139,18 @@ class TaskSubmissionResult(BaseModel):
     hint: str = ""
     columns: Optional[list] = None
     data: Optional[list] = None
+    display_data: Optional[List[List[Optional[str]]]] = None
+    is_status: bool = False
 
 class DatabaseSchemaNodeColumn(BaseModel):
     title: str
     type: str
     description: Optional[str] = None
+    is_pk: Optional[bool] = None
+    is_fk: Optional[bool] = None
+    is_nullable: Optional[bool] = None
+    default_value: Optional[str] = None
+    allowed_values: Optional[List[str]] = None
 
 
 class DatabaseSchemaNodeData(BaseModel):
@@ -161,4 +182,5 @@ class DatabaseSchemaEdge(BaseModel):
 class DatabaseSchemaResponse(BaseModel):
     nodes: List[DatabaseSchemaNode]
     edges: List[DatabaseSchemaEdge]
+    sandbox_access: Optional[Dict[str, Any]] = None
 
