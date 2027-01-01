@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -103,20 +104,40 @@ class TestRatingTestAccountFilter(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(place_test_user)
 
 
-class TestRatingFilterLiveDB(unittest.IsolatedAsyncioTestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.db_url = os.getenv("TEST_USERS_DB_URL", settings.DATABASE_URL)
-        dsn = cls.db_url.replace("postgresql+asyncpg://", "postgresql://")
+def _resolve_live_users_db_url() -> tuple[str, bool]:
+    candidates: list[str] = []
+    override = os.getenv("TEST_USERS_DB_URL")
+    if override:
+        candidates.append(override)
+    env_url = getattr(settings, "DATABASE_URL", "") or ""
+    if env_url and "${" not in env_url:
+        candidates.append(env_url)
+        if "@postgres:5432" in env_url:
+            candidates.append(env_url.replace("@postgres:5432", "@localhost:5430"))
+    candidates.append("postgresql+asyncpg://postgres:postgres@localhost:5430/users_db")
+
+    seen: set[str] = set()
+    for url in candidates:
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        dsn = re.sub(r"^postgresql\+[a-zA-Z0-9_]+:", "postgresql:", url)
         try:
             async def _check():
                 conn = await asyncio.wait_for(asyncpg.connect(dsn), timeout=1.5)
                 await conn.close()
 
             asyncio.run(_check())
-            cls.db_available = True
+            return url, True
         except Exception:
-            cls.db_available = False
+            continue
+    return candidates[0], False
+
+
+class TestRatingFilterLiveDB(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.db_url, cls.db_available = _resolve_live_users_db_url()
 
     def setUp(self):
         if not self.db_available:

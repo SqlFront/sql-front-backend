@@ -14,6 +14,7 @@ from src.schemas.task import (
 )
 from src.utils.schema_inspector import (
     ANCHOR_POSITIONS,
+    DEFAULT_ALLOWED_VALUES,
     DEFAULT_COLUMN_DESCRIPTIONS,
     DEFAULT_TABLE_DESCRIPTIONS,
     SchemaInspector,
@@ -160,6 +161,10 @@ class TestSchemaIntrospection(unittest.IsolatedAsyncioTestCase):
             "имя командира",
         )
         self.assertIn("id", DEFAULT_COLUMN_DESCRIPTIONS["equipment_audit"])
+        self.assertNotIn(
+            "противник",
+            DEFAULT_ALLOWED_VALUES[("military_unit", "unit_type")],
+        )
 
     def test_d2_anchor_positions_do_not_overlap(self):
         items = list(ANCHOR_POSITIONS.items())

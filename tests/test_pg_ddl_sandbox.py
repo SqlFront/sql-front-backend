@@ -126,6 +126,41 @@ class TestSandboxConfigAndInfra(unittest.TestCase):
         self.assertIn("CREATE DATABASE game_db;", init_text)
         self.assertIn("CREATE DATABASE quest_db;", init_text)
 
+    def test_connect_runner_bootstraps_missing_database_unit(self):
+        admin_dsn = "postgresql://postgres:postgres@localhost:5430/quest_sandbox"
+        runner_dsn = pg_ddl_sandbox._derive_runner_dsn(admin_dsn)
+
+        admin_conn = AsyncMock()
+        admin_conn.fetchval.side_effect = [True, True, True, "quest_sandbox", True, True]
+        maint_conn = AsyncMock()
+        maint_conn.fetchval.return_value = False
+        runner_conn = AsyncMock()
+
+        async def fake_connect(dsn, **kwargs):
+            if dsn == runner_dsn:
+                if fake_connect.runner_calls == 0:
+                    fake_connect.runner_calls += 1
+                    raise asyncpg.InvalidCatalogNameError('database "quest_sandbox" does not exist')
+                return runner_conn
+            if dsn == admin_dsn:
+                if fake_connect.admin_calls == 0:
+                    fake_connect.admin_calls += 1
+                    raise asyncpg.InvalidCatalogNameError('database "quest_sandbox" does not exist')
+                return admin_conn
+            if dsn.endswith("/postgres"):
+                return maint_conn
+            raise AssertionError(f"Unexpected DSN: {dsn}")
+
+        fake_connect.runner_calls = 0
+        fake_connect.admin_calls = 0
+
+        with patch.object(pg_ddl_sandbox.asyncpg, "connect", side_effect=fake_connect):
+            conn = asyncio.run(pg_ddl_sandbox._connect_runner(admin_dsn))
+
+        self.assertIs(conn, runner_conn)
+        executed_sql = [call.args[0] for call in maint_conn.execute.await_args_list]
+        self.assertIn('CREATE DATABASE "quest_sandbox"', executed_sql)
+
 
 class TestPgDdlSandboxLive(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -862,6 +897,28 @@ class TestPgDdlSandboxLive(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(bad_res["is_correct"])
             self.assertIn("safehouses", bad_res["hint"])
 
+        await self._assert_no_leftover_sandbox_objects()
+
+    async def test_auto_bootstraps_missing_sandbox_database(self):
+        import secrets
+
+        temp_name = f"sbx_autoboot_{secrets.token_hex(4)}"
+        ephemeral_url = pg_ddl_sandbox._replace_dsn_db(SANDBOX_URL, temp_name)
+        admin_dsn = _plain_dsn(SANDBOX_URL)
+        try:
+            res = await pg_ddl_sandbox.run_ddl(
+                "CREATE SCHEMA podpolye; CREATE TABLE podpolye.t (id INT); "
+                "INSERT INTO podpolye.t VALUES (7); SELECT id FROM podpolye.t",
+                {"mode": "model", "database": temp_name, "setup": [], "expect": []},
+                dsn=ephemeral_url,
+            )
+            self.assertEqual(res, {"columns": ["id"], "data": [[7]], "row_count": 1})
+        finally:
+            conn = await asyncpg.connect(admin_dsn, timeout=3.0)
+            try:
+                await conn.execute(f'DROP DATABASE IF EXISTS "{temp_name}" WITH (FORCE)')
+            finally:
+                await conn.close()
         await self._assert_no_leftover_sandbox_objects()
 
 

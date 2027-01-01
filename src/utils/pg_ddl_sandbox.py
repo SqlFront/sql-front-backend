@@ -1178,11 +1178,19 @@ def _apply_replacements(toks: Sequence[_Tok], repl: Dict[int, str]) -> str:
 #  Подключение и форматирование ошибок
 # =====================================================================
 
+_SAFE_DB_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
 def _normalize_dsn(dsn: Optional[str]) -> str:
     raw = dsn if dsn is not None else get_sandbox_database_url()
     if not raw:
         raise SandboxUnavailableError("SANDBOX_DATABASE_URL не задан")
     return re.sub(r"^postgresql\+[a-zA-Z0-9_]+:", "postgresql:", raw)
+
+
+def _extract_dsn_db(dsn: str) -> str:
+    db_name = unquote((urlsplit(dsn).path or "").lstrip("/"))
+    return db_name or "quest_sandbox"
 
 
 def _replace_dsn_db(dsn: str, db_name: str) -> str:
@@ -1229,8 +1237,62 @@ async def _connect(dsn: str, *, database: Optional[str] = None) -> asyncpg.Conne
         raise SandboxUnavailableError(f"БД песочницы недоступна: {exc}") from exc
 
 
+async def _ensure_sandbox_database(admin_dsn: str) -> None:
+    """Идемпотентно создаёт БД песочницы, если она отсутствует на существующем сервере."""
+    probe: Optional[asyncpg.Connection] = None
+    try:
+        probe = await asyncpg.connect(
+            admin_dsn,
+            statement_cache_size=0,
+            timeout=_CONNECT_TIMEOUT_SEC,
+        )
+        return
+    except asyncpg.InvalidCatalogNameError:
+        pass
+    except _UNAVAILABLE_EXCEPTIONS as exc:
+        raise SandboxUnavailableError(f"БД песочницы недоступна: {exc}") from exc
+    finally:
+        await _safe_close(probe)
+
+    target_db = _extract_dsn_db(admin_dsn)
+    if not _SAFE_DB_NAME_RE.fullmatch(target_db):
+        raise SandboxUnavailableError(f"Некорректное имя БД песочницы: {target_db!r}")
+
+    maint_conn: Optional[asyncpg.Connection] = None
+    last_err: Optional[SandboxUnavailableError] = None
+    for maint_db in ("postgres", "users_db", "template1"):
+        try:
+            maint_conn = await _connect(admin_dsn, database=maint_db)
+            break
+        except SandboxUnavailableError as exc:
+            last_err = exc
+    if maint_conn is None:
+        raise last_err or SandboxUnavailableError("Не удалось подключиться к служебной БД для создания песочницы")
+
+    lock_key = f"bootstrap_db:{target_db}"
+    try:
+        await maint_conn.execute("SELECT pg_advisory_lock(hashtext($1))", lock_key)
+        try:
+            exists = await maint_conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)",
+                target_db,
+            )
+            if not exists:
+                try:
+                    await maint_conn.execute(f"CREATE DATABASE {_quote_ident(target_db)}")
+                except asyncpg.DuplicateDatabaseError:
+                    pass
+                else:
+                    logger.info("Created missing sandbox database %r", target_db)
+        finally:
+            await maint_conn.execute("SELECT pg_advisory_unlock(hashtext($1))", lock_key)
+    finally:
+        await _safe_close(maint_conn)
+
+
 async def _ensure_sandbox_roles(admin_dsn: str) -> None:
-    """Идемпотентно создаёт не-суперпользовательские роли песочницы."""
+    """Идемпотентно создаёт БД и не-суперпользовательские роли песочницы."""
+    await _ensure_sandbox_database(admin_dsn)
     conn = await _connect(admin_dsn)
     try:
         await conn.execute("SELECT pg_advisory_lock(hashtext($1))", _RUNNER_ROLE)
@@ -1301,6 +1363,12 @@ async def _ensure_sandbox_roles(admin_dsn: str) -> None:
         await _safe_close(conn)
 
 
+async def ensure_sandbox_ready(dsn: Optional[str] = None) -> None:
+    """Идемпотентно создаёт БД quest_sandbox и роли песочницы при старте или по требованию."""
+    plain_dsn = _normalize_dsn(dsn)
+    await _ensure_sandbox_roles(plain_dsn)
+
+
 async def _connect_runner(
     admin_dsn: str,
     *,
@@ -1308,13 +1376,25 @@ async def _connect_runner(
 ) -> asyncpg.Connection:
     runner_dsn = _derive_runner_dsn(admin_dsn)
     target = _replace_dsn_db(runner_dsn, database) if database else runner_dsn
+    retry_exceptions: Tuple[type[BaseException], ...] = (
+        (
+            asyncpg.InvalidCatalogNameError,
+            asyncpg.InvalidPasswordError,
+            asyncpg.InvalidAuthorizationSpecificationError,
+        )
+        if database is None
+        else (
+            asyncpg.InvalidPasswordError,
+            asyncpg.InvalidAuthorizationSpecificationError,
+        )
+    )
     try:
         return await asyncpg.connect(
             target,
             statement_cache_size=0,
             timeout=_CONNECT_TIMEOUT_SEC,
         )
-    except (asyncpg.InvalidPasswordError, asyncpg.InvalidAuthorizationSpecificationError):
+    except retry_exceptions:
         await _ensure_sandbox_roles(admin_dsn)
         try:
             return await asyncpg.connect(
