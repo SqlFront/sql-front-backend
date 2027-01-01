@@ -326,6 +326,16 @@ class TestMigrations(unittest.TestCase):
         self.assertIn("Квантунская армия", content)
         self.assertIn("military_service_id_seq", content)
 
+    def test_qa_hidden_test_schema_migration(self):
+        mig = MIGRATIONS_DIR / "game_db" / "005_hidden_test_schema.sql"
+        self.assertTrue(mig.exists(), "game_db migration 005 must exist")
+        content = mig.read_text(encoding="utf-8")
+        self.assertIn("CREATE SCHEMA IF NOT EXISTS game_hidden", content)
+        self.assertIn("70.0", content)
+        self.assertIn("90.0", content)
+        self.assertIn("GRANT USAGE ON SCHEMA game_hidden TO sql_runner", content)
+        self.assertIn("GRANT SELECT ON ALL TABLES IN SCHEMA game_hidden TO sql_runner", content)
+
 
 if __name__ == "__main__":
     unittest.main()

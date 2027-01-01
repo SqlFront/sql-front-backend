@@ -600,6 +600,37 @@ class TestSchemaIntrospection(unittest.IsolatedAsyncioTestCase):
             spy_inspector.get_schema.assert_awaited_with(refresh=False, mission_id=5, task_id=4)
             mock_repo_cls.assert_not_called()
 
+    async def test_game_hidden_excluded_from_live_inspector_and_readonly_for_sql_runner(self):
+        import asyncpg
+
+        try:
+            schema = await self.inspector.get_schema(refresh=True)
+        except Exception as e:
+            self.skipTest(f"game_db at {self.dsn} is not reachable ({e})")
+
+        node_ids = {n["id"] for n in schema["nodes"]}
+        for nid in node_ids:
+            self.assertNotIn("game_hidden", nid)
+
+        # Verify sql_runner read-only access on game_hidden using configured GAME_DATABASE_URL
+        dsn = self.dsn.replace("postgresql+asyncpg://", "postgresql://")
+        conn = None
+        try:
+            conn = await asyncpg.connect(dsn, timeout=3)
+        except Exception as e:
+            self.skipTest(f"sql_runner DSN not reachable ({e})")
+        try:
+            cnt = await conn.fetchval("SELECT COUNT(*) FROM game_hidden.soldier")
+            self.assertGreater(cnt, 1000)
+            current_user = await conn.fetchval("SELECT current_user")
+            if current_user == "sql_runner":
+                with self.assertRaises(asyncpg.InsufficientPrivilegeError):
+                    await conn.execute(
+                        "INSERT INTO game_hidden.medal (id, medal_name, establishment_date) VALUES (99999, 'x', '1945-01-01')"
+                    )
+        finally:
+            await conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
