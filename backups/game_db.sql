@@ -649,6 +649,7 @@ INSERT INTO game_hidden.battle_enemy_unit VALUES (13, 9);
 INSERT INTO game_hidden.battle_enemy_unit VALUES (13, 17);
 INSERT INTO game_hidden.battle_enemy_unit VALUES (10001, 10002);
 INSERT INTO game_hidden.battle_enemy_unit VALUES (10002, 10002);
+INSERT INTO game_hidden.battle_enemy_unit VALUES (10001, 9);
 
 
 --

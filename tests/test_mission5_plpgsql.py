@@ -183,7 +183,11 @@ class TestMission5PLpgSQLExecutor(unittest.IsolatedAsyncioTestCase):
     async def test_m5_08_reproduction_old_query_accepts_left_join_and_ilike(self):
         """M5-08 reproduction: old single-unit test accepts broken LEFT JOIN and ILIKE solutions."""
         old_test_query = "SELECT * FROM get_unit_soldiers('1-я морская бригада') ORDER BY full_name;"
-        expected = [["Волкова Елена Сергеевна", "Горький"]]
+        expected = [
+            ["Белов Алексей Николаевич", "Севастополь"],
+            ["Борисов Фёдор Петрович", "Сталинград"],
+            ["Фролов Павел Сергеевич", "Севастополь"],
+        ]
 
         left_join_ddl = """
         CREATE OR REPLACE FUNCTION get_unit_soldiers(p_unit_name VARCHAR)
@@ -308,12 +312,19 @@ class TestMission5PLpgSQLExecutor(unittest.IsolatedAsyncioTestCase):
         END;
         $$ LANGUAGE plpgsql;
         """
-        tbl_query = "SELECT * FROM get_unit_soldiers('1-я морская бригада');"
+        tbl_query = "SELECT * FROM get_unit_soldiers('1-я морская бригада') ORDER BY 1;"
         for i in range(6):
             res = await self.executor.simulate_ddl(
                 tbl_v1 if i % 2 == 0 else tbl_v2, test_query=tbl_query
             )
-            self.assertEqual(res["data"], [["Волкова Елена Сергеевна", "Горький"]])
+            self.assertEqual(
+                res["data"],
+                [
+                    ["Белов Алексей Николаевич", "Севастополь"],
+                    ["Борисов Фёдор Петрович", "Сталинград"],
+                    ["Фролов Павел Сергеевич", "Севастополь"],
+                ],
+            )
 
     # ------------------------------------------------------------------
     # Tasks 3 & 8: Adversarial tests for 5.1 - 5.5
@@ -331,14 +342,19 @@ class TestMission5PLpgSQLExecutor(unittest.IsolatedAsyncioTestCase):
             {
                 "name": "1-я морская бригада",
                 "sql": "SELECT * FROM get_unit_soldiers('1-я морская бригада') ORDER BY full_name;",
-                "expected_data": [["Волкова Елена Сергеевна", "Горький"]],
+                "expected_data": [
+                    ["Белов Алексей Николаевич", "Севастополь"],
+                    ["Борисов Фёдор Петрович", "Сталинград"],
+                    ["Фролов Павел Сергеевич", "Севастополь"],
+                ],
                 "order_sensitive": True,
             },
             {
                 "name": "62-я армия",
                 "sql": "SELECT * FROM get_unit_soldiers('62-я армия') ORDER BY full_name;",
                 "expected_data": [
-                    ["Павлов Яков Фёдорович", "Волгоград"],
+                    ["Жуковский Виктор Михайлович", "Киев"],
+                    ["Павлов Яков Фёдорович", "Сталинград"],
                     ["Петров Дмитрий Иванович", "Сталинград"],
                     ["Смирнова Анна Васильевна", "Ленинград"],
                 ],
@@ -381,7 +397,7 @@ class TestMission5PLpgSQLExecutor(unittest.IsolatedAsyncioTestCase):
                     "COUNT(*) FILTER (WHERE soldier_id IN (6, 10) AND end_date IS NULL)::int AS other_open_preserved "
                     "FROM military_service;"
                 ),
-                "expected_data": [[41, 3, 0, 2]],
+                "expected_data": [[74, 3, 0, 2]],
             },
         ]
 
@@ -524,7 +540,14 @@ class TestMission5PLpgSQLExecutor(unittest.IsolatedAsyncioTestCase):
         """
         res = await self.executor.simulate_ddl(good_ddl, test_cases=self._task_5_2_cases())
         self.assertTrue(res["all_cases_passed"])
-        self.assertEqual(res["data"], [["Волкова Елена Сергеевна", "Горький"]])
+        self.assertEqual(
+            res["data"],
+            [
+                ["Белов Алексей Николаевич", "Севастополь"],
+                ["Борисов Фёдор Петрович", "Сталинград"],
+                ["Фролов Павел Сергеевич", "Севастополь"],
+            ],
+        )
 
         left_join_ddl = """
         CREATE OR REPLACE FUNCTION get_unit_soldiers(p_unit_name VARCHAR)
@@ -816,7 +839,7 @@ class TestMission5PLpgSQLExecutor(unittest.IsolatedAsyncioTestCase):
         res_proc = await self.executor.simulate_ddl(
             proc_and_debug, test_cases=self._task_5_3_cases(), preview_user_queries=True
         )
-        self.assertEqual(res_proc["user_output"]["data"], [[41]])
+        self.assertEqual(res_proc["user_output"]["data"], [[74]])
         self.assertEqual(res_proc["test_output"]["data"], [[1, False, True, False], [2, True, False, True]])
 
     async def test_live_users_db_migration_020_tasks_106_to_110(self):

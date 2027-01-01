@@ -336,6 +336,16 @@ class TestMigrations(unittest.TestCase):
         self.assertIn("GRANT USAGE ON SCHEMA game_hidden TO sql_runner", content)
         self.assertIn("GRANT SELECT ON ALL TABLES IN SCHEMA game_hidden TO sql_runner", content)
 
+    def test_qa_dml_critical_major_tasks_migration(self):
+        mig = MIGRATIONS_DIR / "users_db" / "021_qa_dml_critical_major_tasks.sql"
+        self.assertTrue(mig.exists(), "users_db migration 021 must exist")
+        content = mig.read_text(encoding="utf-8")
+        self.assertIn("021_qa_dml_critical_major_tasks.sql", content)
+        self.assertIn("qa_score_refunds", content)
+        self.assertNotIn("<RECOMPUTE_AFTER_004>", content)
+        for gid in (4, 13, 14, 16, 21, 31, 37, 38, 39, 40, 41, 48, 51, 54, 55, 57, 58, 60, 61, 62, 64, 76, 77, 78, 80, 81, 82, 83, 107, 108):
+            self.assertIn(f"task_global_id = {gid}", content)
+
 
 if __name__ == "__main__":
     unittest.main()

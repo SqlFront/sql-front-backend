@@ -202,6 +202,7 @@ ON CONFLICT (id) DO NOTHING;
 INSERT INTO game_hidden.battle_enemy_unit (battle_id, enemy_unit_id)
 VALUES
     (10001, 10002),
+    (10001, 9),
     (10002, 10002)
 ON CONFLICT (battle_id, enemy_unit_id) DO NOTHING;
 
